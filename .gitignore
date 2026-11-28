@@ -1,0 +1,23 @@
+# 本地环境配置
+.env
+.env.*
+!/.env.example
+
+# 私有语料与本地实验产物
+/corpus/*
+!/corpus/.gitkeep
+/exports/
+/outputs/
+/checkpoints/
+/runs/
+
+# Python 本地环境与缓存
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# 操作系统生成的文件
+.DS_Store
+Thumbs.db
+desktop.ini
