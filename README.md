@@ -96,3 +96,7 @@
 [![手算反例、离线基准、单卡训练和闭环验证的交付与验收。抽样误差过大时返回第二阶段复查场景，闭环完成后发布复跑材料。](docs/figures/research-roadmap.svg)](docs/figures/research-roadmap.svg)
 
 [论文写作与投稿计划](docs/publication.md)
+
+## 许可证
+
+本仓库的原创内容采用 [Apache License 2.0](LICENSE)。
