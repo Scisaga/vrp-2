@@ -1,0 +1,9 @@
+{
+  "seed": 915733,
+  "tasks": 64,
+  "splits": {"train": 96, "validation": 16, "test": 32, "protected": 4},
+  "sampling": {"checkpoints": 6, "candidates": 4, "branch_ticks": 10500, "episode_ticks": 19500, "rounds": 5},
+  "policy": {"width": 64, "rank": 16, "refresh_rounds": 4, "remove_counts": [2, 4, 8]},
+  "training": {"warm_updates": 240, "adapter_after": 24, "self_updates": 120, "self_rounds": 2, "batch": 3, "new_lr": 0.0003, "adapter_lr": 0.0001, "previous_fraction": 0.5},
+  "measurement": {"budgets_s": [0.6, 1.5], "seeds": [51, 105, 203], "reserve_ms": 15, "min_context_ms": 75, "validation_groups": 16, "max_rounds": null}
+}

@@ -12,6 +12,7 @@
 /outputs/
 /checkpoints/
 /runs/
+/bridge/target/
 
 # Python 本地环境与缓存
 .venv/
