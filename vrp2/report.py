@@ -82,32 +82,32 @@ def metrics(rows):
     }
 
 
-def paired(rows, budget, bridge):
+def paired(rows, budget, bridge, methods=METHODS, baselines=("A", "native"), bootstrap=1200):
     group = defaultdict(lambda: defaultdict(list))
     for row in rows:
         group[row["group"]][row["method"]].append(row)
     cases = []
-    for name, methods in sorted(group.items()):
+    for name, cohorts in sorted(group.items()):
         representative, rates, unassigned = {}, {}, {}
-        for method in METHODS:
-            values = methods[method]
+        for method in methods:
+            values = cohorts[method]
             scores = [r["terminal"]["score"] for r in values]
             ranks = bridge.call("rank", scores=scores)
             scores = [s for r, s in sorted(zip(ranks, scores))]
             representative[method] = scores[len(scores) // 2]
             rates[method] = stat.mean(r["deliverable_on_time"] for r in values)
             unassigned[method] = stat.mean(r["terminal"]["unassigned"] for r in values)
-        ranks = dict(zip(METHODS, bridge.call("rank", scores=[representative[k] for k in METHODS])))
-        cases.append({"group": name, "family": methods["A"][0]["family"], "median_scores": representative,
+        ranks = dict(zip(methods, bridge.call("rank", scores=[representative[k] for k in methods])))
+        cases.append({"group": name, "family": cohorts[methods[0]][0]["family"], "median_scores": representative,
                       "deliverable_rates": rates, "unassigned": unassigned, "ranks": ranks})
     comparisons = {}
-    for baseline in ("A", "native"):
-        for method in METHODS:
+    for baseline in baselines:
+        for method in methods:
             if method == baseline:
                 continue
             values = [float(r["deliverable_rates"][method] - r["deliverable_rates"][baseline]) for r in cases]
             rng = random.Random(4860 + round(budget * 1000))
-            boot = [stat.mean(rng.choices(values, k=len(values))) for _ in range(1200)]
+            boot = [stat.mean(rng.choices(values, k=len(values))) for _ in range(bootstrap)]
             differences = [r["ranks"][method] - r["ranks"][baseline] for r in cases]
             comparisons[f"{method}/{baseline}"] = {
                 "win": sum(x < 0 for x in differences), "tie": differences.count(0), "loss": sum(x > 0 for x in differences),
@@ -117,7 +117,7 @@ def paired(rows, budget, bridge):
     return {"comparisons": comparisons, "instances": cases}
 
 
-def plots(output, rows, groups, budgets):
+def plots(output, rows, groups, budgets, methods=METHODS):
     import matplotlib
 
     matplotlib.use("Agg")
@@ -129,7 +129,7 @@ def plots(output, rows, groups, budgets):
     for col, budget in enumerate(budgets):
         upper, lower = axes[:, col]
         times = [budget * i / 60 for i in range(61)]
-        for method in METHODS:
+        for method in methods:
             related = [r for r in rows if r["method"] == method and r["budget_s"] == budget]
             completion, omitted = [], []
             for t in times:

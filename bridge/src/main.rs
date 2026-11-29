@@ -55,6 +55,8 @@ enum Command {
         version: String,
         seed: u64,
         us: u64,
+        #[serde(default)]
+        from_incumbent: bool,
     },
     Rank {
         scores: Vec<[i64; 3]>,
@@ -211,7 +213,15 @@ fn serve_scene(
                 version: expected,
                 seed,
                 us,
-            } if expected == version => native(problem, initial, version, seed, us),
+                from_incumbent,
+            } if expected == version => {
+                let start = if from_incumbent {
+                    session.incumbent_solution()
+                } else {
+                    initial
+                };
+                native(problem, start, version, seed, us)
+            }
             Command::Verify { .. } | Command::Native { .. } => {
                 Err("latest execution version differs from snapshot".into())
             }

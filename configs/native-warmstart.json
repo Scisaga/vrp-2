@@ -1,0 +1,8 @@
+{
+  "scene_seed": 2473943,
+  "tasks": 64,
+  "splits": {"train": 0, "validation": 12, "test": 48, "protected": 4},
+  "seeds": [271, 503, 907],
+  "budgets_s": [0.6, 1.5],
+  "rule_candidates": ["random", "scarce", "due"]
+}

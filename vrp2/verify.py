@@ -129,16 +129,31 @@ def model_padding(run, cfg, model_dir, device):
     return {"max_abs": delta, "relative_rms": relative_rms, "lengths": [len(single), len(longer)]}
 
 
+def native_handoff(bridge, cfg):
+    scene = make_scene("verify-native-warmstart", 24, "protected", 3918)
+    ep = Episode(bridge, scene, cfg, 502, rounds=0)
+    constructed = ep.run()["terminal"]
+    fields = {"version": scene["version"], "seed": 502, "us": 0}
+    default = bridge.call("native", **fields)
+    warm = bridge.call("native", **fields, from_incumbent=True)
+    assert default["routes"] == scene["initial"] and default["routes"] != warm["routes"]
+    assert warm["routes"] == constructed["routes"] and warm["score"] == constructed["score"]
+    assert warm["oracle_ok"] and warm["native"]["evaluated"] == 0
+    bridge.call("close")
+
+
 def validate(run, cfg, model_dir=None, device="cuda"):
     with Bridge() as bridge:
         protected(bridge, cfg)
         equal_and_cross(bridge)
         score, behavior = mapping_and_restore(bridge, cfg)
+        native_handoff(bridge, cfg)
         assert bridge.call("rank", scores=[[0, -1, -1], [0, -2, 0], [0, -1, -1], [-1, 0, 0]]) == [0, 1, 0, 2]
     assert counts_for(0, [2, 4, 8]) == [] and counts_for(3, [2, 4, 8]) == [2, 3]
     result = {"engine": "pass", "ordered_score": score, "restored_signature": behavior,
               "protected_prefix": "pass", "equal_score_changed_route": "pass", "multi_matrix_mapping": "pass",
-              "budget_limit": "pass", "oracle_parity": "pass", "empty_and_small_removal_masks": "pass"}
+              "budget_limit": "pass", "oracle_parity": "pass", "empty_and_small_removal_masks": "pass",
+              "native_handoff": "pass"}
     if model_dir is not None:
         result["padding"] = model_padding(run, cfg, model_dir, device)
     write(run / "verification.json", result)

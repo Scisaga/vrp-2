@@ -101,6 +101,10 @@ pub fn verified(
 }
 
 impl<'a> Session<'a> {
+    pub fn incumbent_solution(&self) -> &Solution {
+        &self.delivery.as_ref().unwrap_or(&self.best).1
+    }
+
     pub fn new(problem: &'a Problem, version: &'a str, initial: &Solution) -> Result<Self, String> {
         let current = State::new(problem, initial).map_err(|e| e.to_string())?;
         let score = current.score();
