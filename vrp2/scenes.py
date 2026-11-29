@@ -158,6 +158,12 @@ def engine_payload(scene):
     return {key: scene[key] for key in ("version", "tickets", "agents", "matrices", "weights", "initial", "execution")}
 
 
+def open_scene(bridge, scene):
+    if "frozen_request" in scene:
+        return bridge.call("load_frozen", version=scene["version"], request=scene["frozen_request"])
+    return bridge.call("load", scene=engine_payload(scene))
+
+
 def generate(run, cfg):
     manifest = {"generator": GENERATOR, "seed": cfg["seed"], "groups": {}}
     with Bridge() as bridge:

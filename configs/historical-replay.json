@@ -1,0 +1,10 @@
+{
+  "scope": "historical_frozen_snapshot",
+  "max_tasks": 256,
+  "max_agents": 200,
+  "split_seed": 75917,
+  "validation_fraction": 0.25,
+  "seeds": [271, 503, 907],
+  "budgets_s": [0.6, 1.5],
+  "rule_candidates": ["random", "scarce", "due"]
+}

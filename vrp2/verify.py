@@ -2,6 +2,7 @@
 
 import copy
 import random
+from base64 import b64encode
 
 from .bridge import Bridge, BridgeError
 from .episode import Episode, counts_for, signature
@@ -142,18 +143,38 @@ def native_handoff(bridge, cfg):
     bridge.call("close")
 
 
+def frozen_request(bridge):
+    roads = b64encode(bytes(16)).decode()
+    problem = {"locations": [{"id": "L0000"}, {"id": "L0001"}], "matrices": [{"durations": roads, "distances": roads}],
+               "capacityDimensions": [{"name": "C0000"}, {"name": "C0001"}],
+               "agents": [{"id": "A0000", "capacity": ["2", "2"]}, {"id": "A0001", "capacity": ["2", "2"]}],
+               "tickets": [{"id": "T0000", "duration": "10", "latestStart": "300", "latestEnd": "300"},
+                           {"id": "T0001", "type": "TICKET_TYPE_DELIVERY", "location": 1, "demand": ["0", "3"],
+                            "latestStart": "300", "latestEnd": "300"}],
+               "precedences": [{"first": 0, "second": 1}]}
+    routes = [{"agent": 0, "tickets": [0]}, {"agent": 1, "tickets": [1]}]
+    bridge.call("load_frozen", version="verify-canonical", request={"problem": problem, "initialSolution": {"routes": routes}})
+    view = bridge.call("view")
+    child = view["details"][1]
+    assert child["peak"] == [0, 3] and child["stops"][0][1] == 10
+    audit = bridge.call("finish", version="verify-canonical")
+    assert audit["constraints"]["agent_capacity"] == 1 and not audit["physical_ok"]
+    bridge.call("close")
+
+
 def validate(run, cfg, model_dir=None, device="cuda"):
     with Bridge() as bridge:
         protected(bridge, cfg)
         equal_and_cross(bridge)
         score, behavior = mapping_and_restore(bridge, cfg)
         native_handoff(bridge, cfg)
+        frozen_request(bridge)
         assert bridge.call("rank", scores=[[0, -1, -1], [0, -2, 0], [0, -1, -1], [-1, 0, 0]]) == [0, 1, 0, 2]
     assert counts_for(0, [2, 4, 8]) == [] and counts_for(3, [2, 4, 8]) == [2, 3]
     result = {"engine": "pass", "ordered_score": score, "restored_signature": behavior,
               "protected_prefix": "pass", "equal_score_changed_route": "pass", "multi_matrix_mapping": "pass",
               "budget_limit": "pass", "oracle_parity": "pass", "empty_and_small_removal_masks": "pass",
-              "native_handoff": "pass"}
+              "native_handoff": "pass", "canonical_frozen_request": "pass"}
     if model_dir is not None:
         result["padding"] = model_padding(run, cfg, model_dir, device)
     write(run / "verification.json", result)

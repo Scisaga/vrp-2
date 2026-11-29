@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use vrp_core::{Problem, SearchMonitor, SearchOptions, Solution, State, solve_observed};
+use vrp_proto::engine::v1::SolveRequest;
 
 use crate::session::{Action, Budget, Session, Snapshot, packed, unpacked, verified};
 
@@ -23,6 +24,10 @@ struct Request {
 enum Command {
     Load {
         scene: input::Scene,
+    },
+    LoadFrozen {
+        version: String,
+        request: Box<SolveRequest>,
     },
     Close,
     View,
@@ -148,6 +153,18 @@ fn rank(scores: Vec<[i64; 3]>) -> Value {
     )
 }
 
+fn compile_frozen(
+    version: String,
+    request: &SolveRequest,
+) -> Result<(String, Problem, Solution), String> {
+    vrp_model::validate_ready_matrices(request).map_err(|e| e.to_string())?;
+    let compiled = vrp_model::compile(request).map_err(|e| e.to_string())?;
+    let initial = compiled
+        .initial
+        .unwrap_or_else(|| Solution::with_pinned(&compiled.problem));
+    Ok((version, compiled.problem, initial))
+}
+
 fn serve_scene(
     lines: &mut impl Iterator<Item = io::Result<String>>,
     output: &mut impl Write,
@@ -173,7 +190,9 @@ fn serve_scene(
         };
         let result = match request.cmd {
             Command::Close => return send(output, request.id, started, Ok(Value::Null)),
-            Command::Load { .. } => Err("close the current scene before loading another".into()),
+            Command::Load { .. } | Command::LoadFrozen { .. } => {
+                Err("close the current scene before loading another".into())
+            }
             Command::View => Ok(session.view()),
             Command::Restart => session.restart().map(|()| session.view()),
             Command::Slots { task, limit, us } => {
@@ -240,19 +259,26 @@ fn main() -> io::Result<()> {
         match serde_json::from_str::<Request>(&line?) {
             Ok(Request {
                 id,
-                cmd: Command::Load { scene },
-            }) => match scene.compile() {
-                Ok((version, problem, initial)) => serve_scene(
-                    &mut lines,
-                    &mut output,
-                    &problem,
-                    &version,
-                    &initial,
-                    id,
-                    started,
-                )?,
-                Err(error) => send(&mut output, id, started, Err(error))?,
-            },
+                cmd: cmd @ (Command::Load { .. } | Command::LoadFrozen { .. }),
+            }) => {
+                let compiled = match cmd {
+                    Command::Load { scene } => scene.compile(),
+                    Command::LoadFrozen { version, request } => compile_frozen(version, &request),
+                    _ => unreachable!("matched load command"),
+                };
+                match compiled {
+                    Ok((version, problem, initial)) => serve_scene(
+                        &mut lines,
+                        &mut output,
+                        &problem,
+                        &version,
+                        &initial,
+                        id,
+                        started,
+                    )?,
+                    Err(error) => send(&mut output, id, started, Err(error))?,
+                }
+            }
             Ok(Request {
                 id,
                 cmd: Command::Rank { scores },

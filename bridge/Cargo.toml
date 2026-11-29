@@ -9,3 +9,5 @@ libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 vrp-core = { path = "../../vrp-1/crates/vrp-core" }
+vrp-model = { path = "../../vrp-1/crates/vrp-model" }
+vrp-proto = { path = "../../vrp-1/crates/vrp-proto" }

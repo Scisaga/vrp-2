@@ -6,7 +6,7 @@ from collections import defaultdict
 from time import monotonic_ns
 
 from .io import digest
-from .scenes import engine_payload
+from .scenes import open_scene
 
 MODES = {"A": (False, False), "B": (True, False), "C": (False, True), "D": (True, True)}
 
@@ -44,7 +44,7 @@ class Episode:
         self.history = []
         self.context_refs = {}
         self.metrics = defaultdict(int)
-        self.static = bridge.call("load", scene=engine_payload(scene))
+        self.static = open_scene(bridge, scene)
         self.protected = {t for t, item in enumerate(scene["tickets"]) if item["pinned"]}
         self.protected.update(t for t, _ in (scene["execution"] or {}).get("tickets", []))
         self.view = bridge.call("view")

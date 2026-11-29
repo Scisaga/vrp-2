@@ -82,7 +82,7 @@ def metrics(rows):
     }
 
 
-def paired(rows, budget, bridge, methods=METHODS, baselines=("A", "native"), bootstrap=1200):
+def paired(rows, budget, bridge, methods=METHODS, baselines=("A", "native"), bootstrap=1200, clusters=None):
     group = defaultdict(lambda: defaultdict(list))
     for row in rows:
         group[row["group"]][row["method"]].append(row)
@@ -105,14 +105,20 @@ def paired(rows, budget, bridge, methods=METHODS, baselines=("A", "native"), boo
         for method in methods:
             if method == baseline:
                 continue
-            values = [float(r["deliverable_rates"][method] - r["deliverable_rates"][baseline]) for r in cases]
+            grouped = defaultdict(list)
+            for case in cases:
+                group = clusters[case["group"]] if clusters is not None else case["group"]
+                grouped[group].append((case["deliverable_rates"][method] - case["deliverable_rates"][baseline],
+                                       case["unassigned"][method] - case["unassigned"][baseline]))
+            values = [stat.mean(x[0] for x in group) for group in grouped.values()]
             rng = random.Random(4860 + round(budget * 1000))
             boot = [stat.mean(rng.choices(values, k=len(values))) for _ in range(bootstrap)]
             differences = [r["ranks"][method] - r["ranks"][baseline] for r in cases]
             comparisons[f"{method}/{baseline}"] = {
                 "win": sum(x < 0 for x in differences), "tie": differences.count(0), "loss": sum(x > 0 for x in differences),
                 "timely_rate_difference": stat.mean(values), "timely_rate_interval": [percentile(boot, .025), percentile(boot, .975)],
-                "unassigned_difference": stat.mean(r["unassigned"][method] - r["unassigned"][baseline] for r in cases),
+                "unassigned_difference": stat.mean(stat.mean(x[1] for x in group) for group in grouped.values()),
+                "independent_groups": len(grouped),
             }
     return {"comparisons": comparisons, "instances": cases}
 

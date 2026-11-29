@@ -4,14 +4,16 @@ import argparse
 import hashlib
 import os
 import random
+from collections import defaultdict
 from pathlib import Path
+from statistics import mean
 from time import monotonic_ns, process_time_ns
 
 from vrp2.bridge import Bridge
 from vrp2.episode import Episode
-from vrp2.io import ENGINE_REVISION, MODEL, REVISION, ROOT, digest, read, write
+from vrp2.io import ENGINE, ENGINE_REVISION, MODEL, REVISION, ROOT, digest, files_digest, read, write
 from vrp2.report import export_rows, median, metrics, nanfmt, paired, plots
-from vrp2.scenes import engine_payload, generate
+from vrp2.scenes import generate, open_scene
 
 METHODS = ("native", "rule", "learned")
 LABELS = {"native": "原生默认", "rule": "规则初解", "learned": "学习初解"}
@@ -36,7 +38,7 @@ def request(bridge, cfg, scene_path, method, seed, budget_s, model=None, rule="r
 
     warm, actions, contexts = None, None, None
     if method == "native":
-        bridge.call("load", scene=engine_payload(scene))
+        open_scene(bridge, scene)
     else:
         episode = Episode(bridge, scene, cfg, seed, "B" if learned else "A", model,
                           started=started, deadline=deadline, rule=rule, rounds=0)
@@ -52,7 +54,13 @@ def request(bridge, cfg, scene_path, method, seed, budget_s, model=None, rule="r
         raise RuntimeError("native did not receive the verified construction incumbent")
     for event in history:
         event["ns"] = handoff - started + event.pop("search_us") * 1000
-    first = [event["ns"] for event in history if event["deliverable"]]
+    if scene.get("native_history_certified", True):
+        first = [event["ns"] for event in history if event["deliverable"]]
+    else:
+        # 未被权重覆盖的物理约束没有早期解可复核。终局路线和原起点均有独立证明。
+        first = [event["ns"] for event in history if terminal["deliverable"] and event["score"] == terminal["score"]]
+        if warm is None and scene.get("initial_deliverable"):
+            first.append(history[0]["ns"])
     if warm is not None and warm["first_ns"] is not None:
         first.append(warm["first_ns"])
     bridge.call("close")
@@ -66,6 +74,7 @@ def request(bridge, cfg, scene_path, method, seed, budget_s, model=None, rule="r
            "elapsed_ns": elapsed, "over_ns": max(0, elapsed - time_limit), "python_cpu_ns": py_ns, "worker_cpu_ns": rust_ns,
            "initial": warm["initial"] if warm else None, "warm_seed": warm["terminal"] if warm else None,
            "handoff_ns": handoff - started, "remaining_us": remaining_us, "first_ns": min(first, default=None),
+           "policy_committed": sum(a["status"] == "committed" for a in actions) if actions else 0,
            "terminal": terminal, "history": (warm["history"] if warm else []) + history,
            "termination": terminal["native"]["stop_reason"], "rounds": None, "metrics": warm_metrics,
            "gpu_stream_ns": sum(v for k, v in warm_metrics.items() if k.endswith("_gpu_ns")),
@@ -96,8 +105,10 @@ def rule_validation(run, bridge, cfg, config, groups):
     budget, seed = min(config["budgets_s"]), config["seeds"][0]
     rules = config["rule_candidates"]
     rows = {rule: [] for rule in rules}
-    totals = dict.fromkeys(rules, 0)
+    ranks_by_shift = {rule: defaultdict(list) for rule in rules}
+    hits_by_shift = {rule: defaultdict(list) for rule in rules}
     for group in groups:
+        shift = group.get("shift", group["key"])
         scores = {}
         order = rules.copy()
         random.Random(group["seed"] + seed).shuffle(order)
@@ -105,25 +116,44 @@ def rule_validation(run, bridge, cfg, config, groups):
             artifact = request(bridge, cfg, run / group["file"], "rule", seed, budget, rule=rule)
             row = artifact["row"]
             rows[rule].append(row)
+            hits_by_shift[rule][shift].append(row["deliverable_on_time"])
             scores[rule] = row["terminal"]["score"]
             write(run / "validation" / "rules" / f"{group['key']}-{rule}.json.gz", artifact)
         ranks = bridge.call("rank", scores=[scores[rule] for rule in rules])
         for rule, rank in zip(rules, ranks):
-            totals[rule] += rank
-    overview = {rule: {"timely": sum(row["deliverable_on_time"] for row in rows[rule]), "rank_sum": totals[rule],
+            ranks_by_shift[rule][shift].append(rank)
+    overview = {rule: {"timely": sum(row["deliverable_on_time"] for row in rows[rule]),
+                       "shift_hit_rate": mean(map(mean, hits_by_shift[rule].values())),
+                       "rank_sum": sum(sum(ranks) for ranks in ranks_by_shift[rule].values()),
+                       "mean_shift_rank": mean(map(mean, ranks_by_shift[rule].values())),
                        "handoff_ms": median(row["handoff_ns"] / 1e6 for row in rows[rule])} for rule in rules}
-    chosen = min(rules, key=lambda rule: (-overview[rule]["timely"], totals[rule], overview[rule]["handoff_ms"], rule))
-    selected = {"rule": chosen, "budget_s": budget, "seed": seed, "instances": len(groups), "candidates": overview}
+    chosen = min(rules, key=lambda rule: (-overview[rule]["shift_hit_rate"], overview[rule]["mean_shift_rank"],
+                                          overview[rule]["handoff_ms"], rule))
+    selected = {"rule": chosen, "budget_s": budget, "seed": seed, "instances": len(groups),
+                "independent_groups": len(ranks_by_shift[chosen]), "candidates": overview}
     write(path, selected)
     print(f"validation rule selection: {selected}", flush=True)
     return selected
 
 
-def evaluate(run, config, prior, model_dir):
+def evaluate(run, config, prior, model_dir, prepared=False):
     from vrp2.evaluation import hardware, load_selected
 
     cfg = read(prior / "config.json")
-    split = prepare(run, config, prior)
+    split = read(run / "split.json") if prepared else prepare(run, config, prior)
+    historical = split.get("scope") == "historical_frozen_snapshot"
+    if prepared:
+        if not historical or read(run / "config.json") != config:
+            raise ValueError("prepared historical cohort and configuration differ")
+        seen = set()
+        for cohort in ("validation", "test"):
+            shifts = {row["shift"] for row in split["groups"][cohort]}
+            if shifts & seen or not shifts:
+                raise ValueError("historical shift groups cross validation and holdout")
+            seen.update(shifts)
+            for row in split["groups"][cohort]:
+                if digest(read(run / row["file"])) != row["sha256"] or not row["oracle_equivalent"]:
+                    raise ValueError("prepared historical input fingerprint or oracle proof mismatch")
     model, checkpoint, cold_load_ns, source = load_selected(prior, cfg, model_dir, "cuda")
     groups = split["groups"]["validation"]
     seed, budget = config["seeds"][0], min(config["budgets_s"])
@@ -139,8 +169,12 @@ def evaluate(run, config, prior, model_dir):
                     "checkpoint": checkpoint["sha256"], "engine_revision": ENGINE_REVISION,
                     "source": source, "experiment_code_sha256": hashlib.sha256(raw).hexdigest(), "dataset_hash": digest(split),
                     "prior_dataset_hash": digest(read(prior / "split.json")), "clock_reserve_ms": cfg["measurement"]["reserve_ms"],
-                    "checkpoint_config_hash": digest(cfg), "hardware": hardware(model), "scope": "frozen_snapshot",
+                    "checkpoint_config_hash": digest(cfg), "hardware": hardware(model), "scope": split.get("scope", "frozen_snapshot"),
                     "native_options": {"strategy": "Candidate", "threads": 1, "unimproved_limit": None}, "methods": list(METHODS)}
+        if historical:
+            compiler_inputs = [*ENGINE.glob("crates/vrp-model/src/*.rs"), *ENGINE.glob("crates/vrp-proto/*.rs"),
+                               *ENGINE.glob("crates/vrp-proto/src/*.rs"), *ENGINE.glob("proto/**/*.proto")]
+            manifest["compiler_hash"] = files_digest(ENGINE, compiler_inputs)
         if protocol.exists() and read(protocol) != manifest:
             raise ValueError("source, environment or frozen warm-start protocol changed")
         write(protocol, manifest)
@@ -159,7 +193,8 @@ def evaluate(run, config, prior, model_dir):
                             raise RuntimeError("protected prefix changed across native handoff")
                 if not path.exists():
                     write(path, result)
-        print(f"protected smoke: {len(split['groups']['protected']) * len(METHODS)} verified requests", flush=True)
+        if split["groups"]["protected"]:
+            print(f"protected smoke: {len(split['groups']['protected']) * len(METHODS)} verified requests", flush=True)
         holdout = split["groups"]["test"]
         for i, group in enumerate(holdout, 1):
             for seed in config["seeds"]:
@@ -175,17 +210,23 @@ def evaluate(run, config, prior, model_dir):
 
 
 def markdown(summary):
-    lines = ["# 原生 Candidate 初解热启动对照", "",
-             f"{summary['instances']} 个新留出实例，共 {summary['requests']} 次完整请求。规则初解在验证集选用 `{summary['rule_selection']['rule']}`。",
+    historical = summary["scope"] == "historical_frozen_snapshot"
+    title = "历史冻结快照热启动回放" if historical else "原生 Candidate 初解热启动对照"
+    population = f"{summary['instances']} 个留出实例" + (f"，覆盖 {summary['shift_groups']} 个独立班次组" if historical else "")
+    lines = [f"# {title}", "",
+             f"{population}，共 {summary['requests']} 次完整请求。规则初解在验证集选用 `{summary['rule_selection']['rule']}`。",
              "两种热启动均在常驻引擎内交接初解，原生求解使用各自剩余时间。", "",
-             "| 时限 | 方法 | 按时交付 | 平均未派 | 初解未派中位 | 首次达标中位 ms | 返回 P95 ms | 超时 |",
+             f"| 时限 | 方法 | 按时交付 | 平均未派 | 初解未派中位 | {'首次可证达标' if historical else '首次达标'}中位 ms | 返回 P95 ms | 超时 |",
              "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
     for budget, methods in summary["budgets"].items():
         for method in METHODS:
             m = methods[method]
             lines.append(f"| {budget} s | {LABELS[method]} | {m['timely']}/{m['requests']} | {m['unassigned_mean']:.2f} | "
                          f"{nanfmt(m['initial_unassigned'], 1)} | {nanfmt(m['first_ms'], 1)} | {m['p95_ms']:.2f} | {m['timeouts']} |")
-    lines += ["", "首次达标中位数基于命中请求。曲线包含首次得到完整方案的事件，按时交付还要求在截止前返回独立全量复核结果。",
+    explanation = ("首达标中位数基于可证命中的请求。物理边界由 hard 覆盖的场景使用原生事件，其余采用可证明的时刻上界。"
+                   " 交付率差先在班次组内平均，区间按班次组重采样。" if historical
+                   else "首次达标中位数基于命中请求。曲线包含首次得到完整方案的事件，按时交付还要求在截止前返回独立全量复核结果。")
+    lines += ["", explanation,
               "", "| 时限 | 方法对照 | 实例分数胜/平/负 | 按时交付率差和 95% 区间，百分点 |",
               "| --- | --- | --- | --- |"]
     for budget, pairs_ in summary["pairs"].items():
@@ -215,7 +256,9 @@ def report(run):
     if observed != expected or len(rows) != len(expected) or any(not r["terminal"]["oracle_ok"] for r in rows):
         raise ValueError("incomplete warm-start comparison or final score verification failure")
     cold = read(run / "validation" / "cold.json")
+    clusters = {group["key"]: group["shift"] for group in groups} if frozen["scope"] == "historical_frozen_snapshot" else None
     summary = {"instances": len(groups), "requests": len(rows), "rule_selection": frozen["rule_selection"],
+               "scope": frozen["scope"], "shift_groups": len(set(clusters.values())) if clusters is not None else len(groups),
                "checkpoint": frozen["checkpoint"], "budgets": {}, "pairs": {},
                "cold": {"model_load_s": cold["model_load_ns"] / 1e9, "first_request_s": cold["row"]["elapsed_ns"] / 1e9}}
     with Bridge() as bridge:
@@ -228,12 +271,13 @@ def report(run):
                     "handoff_ms": median(row["handoff_ns"] / 1e6 for row in cohort),
                     "native_ms": median(row["terminal"]["native"]["engine_us"] / 1000 for row in cohort),
                     "handoff_unassigned": median(row["warm_seed"]["unassigned"] for row in cohort if row["warm_seed"]),
+                    "policy_inserted_requests": sum(row.get("policy_committed", 0) > 0 for row in cohort),
                     "positive_search_allowance": sum(row["remaining_us"] > 0 for row in cohort),
                     "hit_by_ms": {str(ms): sum(row["first_ns"] is not None and row["first_ns"] <= ms * 1e6 for row in cohort)
                                   for ms in (100, 250, 500)},
                 }
             summary["budgets"][str(budget)] = cohorts
-            summary["pairs"][str(budget)] = paired(subset, budget, bridge, METHODS, ("native", "rule"), bootstrap=5000)
+            summary["pairs"][str(budget)] = paired(subset, budget, bridge, METHODS, ("native", "rule"), bootstrap=5000, clusters=clusters)
     output = run / "report"
     output.mkdir(parents=True, exist_ok=True)
     export_rows(output, rows)
@@ -250,13 +294,14 @@ def main():
     parser.add_argument("--prior-run", type=Path, default=ROOT / "runs/first-research")
     parser.add_argument("--run", type=Path, required=True)
     parser.add_argument("--model-dir", type=Path, default=ROOT.parent / "models" / f"qwen-{REVISION}")
+    parser.add_argument("--prepared", action="store_true", help="use a prepared historical replay cohort")
     parser.add_argument("action", choices=("run", "report"))
     args = parser.parse_args()
     run = args.run.resolve()
     if args.action == "report":
         report(run)
     else:
-        evaluate(run, read(args.config), args.prior_run.resolve(), args.model_dir.resolve())
+        evaluate(run, read(args.config), args.prior_run.resolve(), args.model_dir.resolve(), args.prepared)
 
 
 if __name__ == "__main__":

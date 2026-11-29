@@ -120,6 +120,11 @@ impl<'a> Session<'a> {
         Ok(session)
     }
 
+    fn has_time_dependencies(&self) -> bool {
+        !self.problem.precedences.is_empty()
+            || self.problem.execution.past.iter().any(|p| !p.is_empty())
+    }
+
     fn offer(&mut self) {
         let score = self.current.score();
         if score > self.best.0 {
@@ -135,7 +140,17 @@ impl<'a> Session<'a> {
                     && route.unreachable_legs == 0
             })
         {
-            self.delivery = Some((score, self.current.solution()));
+            let solution = self.current.solution();
+            let constraint = C::RefTicketAfterDepTicket;
+            if !self.has_time_dependencies()
+                || self.problem.weights.get(constraint).hard > 0
+                || oracle::evaluate(self.problem, &solution)
+                    .total(constraint)
+                    .amount
+                    == 0
+            {
+                self.delivery = Some((score, solution));
+            }
         }
     }
 
@@ -154,6 +169,10 @@ impl<'a> Session<'a> {
     pub fn view(&self) -> Value {
         let p = self.problem;
         let current = self.current.solution();
+        // 路线级推时无法看到异车前置，直接读取完整推时的站点时刻。
+        let scheduled = self
+            .has_time_dependencies()
+            .then(|| oracle::evaluate(p, &current));
         let mut scratch = Scratch::new(p.dims);
         let details: Vec<_> = current
             .routes
@@ -161,14 +180,30 @@ impl<'a> Session<'a> {
             .enumerate()
             .map(|(a, r)| {
                 let a = a as u32;
-                let mut stops = Vec::with_capacity(r.len());
-                let s = evaluate_route(p, a, r, &mut scratch, |_, arrival, start, end| {
-                    stops.push([arrival, start, end])
-                });
+                let exact = scheduled
+                    .as_ref()
+                    .and_then(|e| e.routes.iter().find(|route| route.agent == a));
+                let (stops, peak) = if let Some(route) = exact {
+                    (
+                        route
+                            .stops
+                            .iter()
+                            .map(|stop| [stop.arrival, stop.start, stop.end])
+                            .collect(),
+                        route.peak_load.as_slice(),
+                    )
+                } else {
+                    let mut stops = Vec::with_capacity(r.len());
+                    evaluate_route(p, a, r, &mut scratch, |_, arrival, start, end| {
+                        stops.push([arrival, start, end])
+                    });
+                    (stops, scratch.peak())
+                };
+                let s = self.current.summary(a);
                 let margin = p.agents[a as usize].end_time.map(|end| end - s.end_time);
-                json!({"stops": stops, "peak": scratch.peak(), "margin": margin, "end": s.end_time,
+                json!({"stops": stops, "peak": peak, "margin": margin, "end": s.end_time,
                 "travel_s": s.travel_time, "travel_m": s.travel_distance,
-                "score": packed(route_score(p, a, &s))})
+                "score": packed(route_score(p, a, s))})
             })
             .collect();
         let unassigned = p.tickets.len() - current.assigned_count();

@@ -4,7 +4,7 @@
 
 ## 环境
 
-- 在与 `vrp-2` 同级的 `vrp-1` 工作树使用 `08dd04c6fad391b19ee1c13c87706a926a556b30`。桥接作为单独的 Rust 程序编译，直接依赖该修订的 `vrp-core`。独立部署可从该修订的 Git 归档使用 `Cargo.toml` 和 `crates/vrp-core`，并在归档根目录的 `.vrp1-revision` 写入完整修订。
+- 在与 `vrp-2` 同级的 `vrp-1` 工作树使用 `08dd04c6fad391b19ee1c13c87706a926a556b30`。桥接作为单独的 Rust 程序编译。独立部署可从该修订的 Git 归档使用 `Cargo.toml`、`crates/vrp-core`、`crates/vrp-model`、`crates/vrp-proto` 和 `proto/`，并在归档根目录的 `.vrp1-revision` 写入完整修订。
 - 使用 Python 3.12、Rust 1.91.1、PyTorch 2.9.1+cu128、Transformers 5.3.0。在本轮中保留 Transformers 的 PyTorch 混合因果实现。训练依赖和其他版本见 `requirements.txt` 及试验固化清单中的 `pip_freeze`。
 - 使用 `Qwen/Qwen3.5-0.8B-Base` 修订 `dc7cdfe2ee4154fa7e30f5b51ca41bfa40174e68`。权重分片 SHA-256 为 `c2b1e5a17d9c1e27685d92ed9b382911ebb99955ecd89052d1721241adfbab6c`。模型只加载文本骨干的张量，直接用结构化嵌入与注意力掩码获取对象隐状态。[官方模型及权重](https://huggingface.co/Qwen/Qwen3.5-0.8B-Base/tree/dc7cdfe2ee4154fa7e30f5b51ca41bfa40174e68) · [Transformers Qwen3.5 接口](https://huggingface.co/docs/transformers/model_doc/qwen3_5)
 
