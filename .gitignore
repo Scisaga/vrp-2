@@ -7,12 +7,16 @@
 /corpus/*
 !/corpus/.gitkeep
 /exports/
+/logs/
+/models/
 /outputs/
 /checkpoints/
 /runs/
 
 # Python 本地环境与缓存
 .venv/
+*.egg-info/
+.ruff_cache/
 __pycache__/
 *.py[cod]
 .pytest_cache/
