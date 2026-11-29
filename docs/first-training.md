@@ -73,6 +73,10 @@ python -m vrp2 "${args[@]}" report
 | `evaluation/` 和 `replay/` | 配对请求、动作完整轨迹、原生最佳事件、重放与上下文诊断 |
 | `report/` | 逐请求 CSV、完整 JSON 汇总、时间曲线及报告 |
 
-在线时钟覆盖每次读取和投影输入、桥接、完整候选试评估、模型调用、搜索与最终复核。在线轮数不限，标签采集固定评估计数上限和轮次。原生监视器提供最佳事件，尚无单独的初解完成事件。在线曲线记录最佳方案随时间的变化，交付统计另外检查返回时限。
+在线时钟覆盖每次读取和投影输入、桥接、完整候选试评估、模型调用、搜索与最终复核。在线轮数不限，标签采集固定评估计数上限和轮次。在线曲线记录最佳方案随时间的变化，交付统计另外检查返回时限。
+
+原生初解可用 `python -m scripts.first_training_native_initial --config "$config" --run "$run"` 补测。该命令编译引擎的隔离副本，在原生初始化插入循环结束时记录事件。产物位于 `report/native-initial.json` 和 `report/native-initial.md`，完整原生对照使用主评测记录。
 
 使用 `python -m scripts.first_training_search_probe --config "$config" --run "$run" --model-dir models/qwen-base` 在验证集复查搜索阶段。该命令额外核对模型搜索快照恢复，并比较贪心移除与基于同一模型输出的无放回采样。结果位于 `evaluation/removal-probe/`。
+
+使用 `python -m scripts.first_training_deadline_audit --config "$config" --run "$run"` 在规则组复查回收暂停与搜索截止时间的关系。计时诊断位于 `report/deadline-audit.json`。
