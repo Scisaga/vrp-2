@@ -1,0 +1,210 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="1080" viewBox="0 0 1200 1080" role="img" aria-labelledby="title description" xml:lang="zh-CN">
+  <title id="title">vrp-2 学习式求解与联合训练架构</title>
+  <desc id="description">业务快照和计算预算进入关系与数值编码，再由 Qwen 骨干生成共享状态。构造、搜索和价值模块控制 vrp-1 求解，搜索反馈进入下一轮编码，最佳候选经独立全量验分和最新执行状态复核后交付。另一路采集轨迹并进行有限预算分支，监督和联合训练更新模型版本。</desc>
+  <defs>
+    <linearGradient id="paper" x2="0" y2="1">
+      <stop stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#f4f7fb"/>
+    </linearGradient>
+    <linearGradient id="backbone" x2="1" y2="0">
+      <stop stop-color="#e2edff"/>
+      <stop offset="1" stop-color="#f2f6ff"/>
+    </linearGradient>
+    <marker id="online-arrow" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="10" markerHeight="10" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0 0 10 5 0 10Z" fill="#2a62cb"/>
+    </marker>
+    <marker id="feedback-arrow" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="10" markerHeight="10" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0 0 10 5 0 10Z" fill="#137569"/>
+    </marker>
+    <marker id="offline-arrow" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="10" markerHeight="10" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0 0 10 5 0 10Z" fill="#7450ac"/>
+    </marker>
+    <marker id="value-arrow" viewBox="0 0 8 8" refX="8" refY="4" markerWidth="8" markerHeight="8" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0 0 8 4 0 8Z" fill="#52719c"/>
+    </marker>
+  </defs>
+  <style>
+    text {
+      font-family: "Noto Sans SC", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", system-ui, sans-serif;
+      fill: #142640;
+    }
+    .kicker { font-size: 17px; font-weight: 700; fill: #285ab2; }
+    .heading { font-size: 38px; font-weight: 700; }
+    .panel-title { font-size: 24px; font-weight: 700; }
+    .card-title { font-size: 21px; font-weight: 700; }
+    .label { font-size: 18px; font-weight: 700; }
+    .detail { font-size: 17px; fill: #435b74; }
+    .legend { font-size: 17px; fill: #435b74; }
+    .purple { fill: #583485; }
+    .green { fill: #075e53; }
+    .input-card { fill: #f4f7fb; stroke: #e0e8f2; }
+    .model-card { fill: #ffffff; stroke: #c4d6f3; }
+    .engine-card { fill: #ffffff; stroke: #badbd3; }
+    .training-card { fill: #ffffff; stroke: #daccf0; }
+    .link { fill: none; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
+    .online { stroke: #2a62cb; }
+    .feedback { stroke: #137569; }
+    .offline { stroke: #7450ac; stroke-dasharray: 6 5; }
+    .value { stroke: #52719c; stroke-width: 1.8; }
+  </style>
+
+  <rect x="12" y="12" width="1176" height="1056" rx="24" fill="url(#paper)" stroke="#d7e2ef"/>
+  <path d="M64 136H1160" stroke="#dce6f1"/>
+
+  <g>
+    <text class="kicker" x="64" y="53">vrp-2 · 技术架构</text>
+    <text class="heading" x="64" y="104">学习式求解与联合训练</text>
+    <path class="link online" d="M938 52H973" marker-end="url(#online-arrow)"/>
+    <text class="legend" x="985" y="58">在线数据与决策</text>
+    <path class="link feedback" d="M938 78H973" marker-end="url(#feedback-arrow)"/>
+    <text class="legend" x="985" y="84">搜索反馈</text>
+    <path class="link offline" d="M938 104H973" marker-end="url(#offline-arrow)"/>
+    <text class="legend" x="985" y="110">离线训练与更新</text>
+  </g>
+
+  <!-- The online path runs downward. Its state feedback returns through the left margin. -->
+  <g>
+    <rect x="64" y="152" width="808" height="113" rx="16" fill="#ffffff" stroke="#d4e1ef"/>
+    <text class="panel-title" x="86" y="181">业务快照与求解预算</text>
+    <text class="detail" x="850" y="180" text-anchor="end">vrp-1 根据执行事实投影剩余问题</text>
+
+    <rect class="input-card" x="86" y="194" width="242" height="56" rx="9"/>
+    <text class="label" x="102" y="216">任务与资源</text>
+    <text class="detail" x="102" y="239">有向时距、技能与约束</text>
+
+    <rect class="input-card" x="347" y="194" width="242" height="56" rx="9"/>
+    <text class="label" x="363" y="216">执行事实</text>
+    <text class="detail" x="363" y="239">在途位置、实际载荷与锁</text>
+
+    <rect class="input-card" x="608" y="194" width="242" height="56" rx="9"/>
+    <text class="label" x="624" y="216">状态与预算</text>
+    <text class="detail" x="624" y="239">执行版本、当前方案与时限</text>
+  </g>
+
+  <g>
+    <rect x="64" y="294" width="808" height="347" rx="16" fill="#edf4ff" stroke="#c6d9f5"/>
+    <text class="panel-title" x="86" y="326">vrp-2 · 场景编码与学习决策</text>
+    <text class="detail" x="850" y="326" text-anchor="end">训练与推理位于 vrp-core 外</text>
+
+    <rect class="model-card" x="86" y="346" width="344" height="78" rx="11"/>
+    <text class="card-title" x="106" y="377">关系与数值编码</text>
+    <text class="detail" x="106" y="402">对象、有向边、约束与动态状态</text>
+
+    <rect x="456" y="346" width="394" height="78" rx="11" fill="url(#backbone)" stroke="#b4ccf1"/>
+    <text class="card-title" x="476" y="377">Qwen3.5-0.8B-Base</text>
+    <text class="detail" x="476" y="402">输入适配器 · 混合因果骨干 · 共享状态</text>
+
+    <rect class="model-card" x="86" y="459" width="243" height="95" rx="11"/>
+    <text class="card-title" x="104" y="488">初解构造</text>
+    <text class="detail" x="104" y="514">分组与资源匹配</text>
+    <text class="detail" x="104" y="538">插入顺序与路线骨架</text>
+
+    <rect class="model-card" x="347" y="459" width="243" height="95" rx="11"/>
+    <text class="card-title" x="365" y="488">价值与耗时预测</text>
+    <text class="detail" x="365" y="514">结果质量、达标概率</text>
+    <text class="detail" x="365" y="538">计算成本与停止依据</text>
+
+    <rect class="model-card" x="608" y="459" width="242" height="95" rx="11"/>
+    <text class="card-title" x="626" y="488">搜索决策</text>
+    <text class="detail" x="626" y="514">算子、对象与参数</text>
+    <text class="detail" x="626" y="538">扰动、接受与阶段预算</text>
+
+    <rect x="86" y="584" width="764" height="41" rx="9" fill="#dae8ff" stroke="#bad0f2"/>
+    <text class="label" x="106" y="611">求解环境适配</text>
+    <text class="detail" x="268" y="611">观察与动作 · 搜索状态保存与恢复 · 预算中断</text>
+  </g>
+
+  <g>
+    <rect x="64" y="666" width="808" height="333" rx="16" fill="#edf8f5" stroke="#c2e2d9"/>
+    <text class="panel-title green" x="86" y="698">vrp-1 · 求解、评分与采用</text>
+    <text class="detail" x="850" y="697" text-anchor="end">遵循原始业务约束与执行承诺</text>
+
+    <rect class="engine-card" x="456" y="717" width="394" height="82" rx="11"/>
+    <text class="card-title" x="476" y="750">构造、搜索与增量评分</text>
+    <text class="detail" x="476" y="777">执行算子并维护工作状态</text>
+
+    <rect class="engine-card" x="86" y="717" width="344" height="82" rx="11"/>
+    <text class="card-title" x="106" y="750">搜索反馈</text>
+    <text class="detail" x="106" y="777">当前解、最佳解、三级得分与耗时</text>
+
+    <rect class="engine-card" x="86" y="829" width="344" height="75" rx="11"/>
+    <text class="card-title" x="106" y="859">独立全量验分</text>
+    <text class="detail" x="106" y="884">hard → medium → soft</text>
+    <text class="detail" x="274" y="820" style="font-size:15px">最佳候选</text>
+
+    <rect class="engine-card" x="456" y="829" width="394" height="75" rx="11"/>
+    <text class="card-title" x="476" y="859">采用复核</text>
+    <text class="detail" x="476" y="884">按最新执行事实核对方案与承诺</text>
+
+    <rect x="86" y="929" width="764" height="52" rx="10" fill="#d9f0e8" stroke="#b4dace"/>
+    <text class="card-title green" x="106" y="962">可采用方案</text>
+    <text class="detail" x="258" y="962">在预算内取得并经复核的最佳方案</text>
+    <circle cx="821" cy="955" r="12" fill="#137569"/>
+    <path d="m815 955 4 4 8-8" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <!-- Training follows the dashed path from trajectory collection back to the model. -->
+  <g>
+    <rect x="916" y="294" width="244" height="705" rx="16" fill="#f5f0fc" stroke="#dfd0f2"/>
+    <text class="panel-title purple" x="936" y="326" style="font-size:22px">离线数据与联合训练</text>
+
+    <rect class="training-card" x="936" y="346" width="204" height="78" rx="11"/>
+    <text class="card-title" x="954" y="377">更新模型</text>
+    <text class="detail" x="954" y="402">版本化权重与适配器</text>
+
+    <rect class="training-card" x="936" y="460" width="204" height="97" rx="11"/>
+    <text class="card-title" x="954" y="490">监督与联合训练</text>
+    <text class="detail" x="954" y="516">多策略监督初始化</text>
+    <text class="detail" x="954" y="540">轨迹回报或配对结果</text>
+
+    <rect class="training-card" x="936" y="593" width="204" height="98" rx="11"/>
+    <text class="card-title" x="954" y="623">有限预算分支</text>
+    <text class="detail" x="954" y="649">从同一状态抽样比较</text>
+    <text class="detail" x="954" y="673">记录达标时间与终局</text>
+
+    <rect class="training-card" x="936" y="717" width="204" height="107" rx="11"/>
+    <text class="card-title" x="954" y="749">轨迹与场景采集</text>
+    <text class="detail" x="954" y="775">合成场景与在途事件</text>
+    <text class="detail" x="954" y="799">状态、动作与后果</text>
+
+    <path d="M936 850H1140" stroke="#ddcfed"/>
+    <text class="label purple" x="936" y="884">联合学习信号</text>
+    <text class="detail" x="936" y="915">终端质量反馈给构造策略</text>
+    <text class="detail" x="936" y="942">模型初解供搜索策略训练</text>
+  </g>
+
+  <g aria-hidden="true">
+    <path class="link online" d="M416 265V346" marker-end="url(#online-arrow)"/>
+    <path class="link online" d="M430 385H456" marker-end="url(#online-arrow)"/>
+    <path class="link online" d="M653 424V440M207 440H729"/>
+    <path class="link online" d="M207 440V459" marker-end="url(#online-arrow)"/>
+    <path class="link online" d="M468 440V459" marker-end="url(#online-arrow)"/>
+    <path class="link online" d="M729 440V459" marker-end="url(#online-arrow)"/>
+    <path class="link value" d="M347 506H329" marker-end="url(#value-arrow)"/>
+    <path class="link value" d="M590 506H608" marker-end="url(#value-arrow)"/>
+    <path class="link online" d="M207 554V562Q207 569 214 569H722Q729 569 729 562V554"/>
+    <path class="link online" d="M468 569V584" marker-end="url(#online-arrow)"/>
+    <path class="link online" d="M566 625V717" marker-end="url(#online-arrow)"/>
+    <path class="link online" d="M456 758H430" marker-end="url(#online-arrow)"/>
+    <path class="link online" d="M258 799V829" marker-end="url(#online-arrow)"/>
+    <path class="link online" d="M430 867H456" marker-end="url(#online-arrow)"/>
+    <path class="link online" d="M653 904V929" marker-end="url(#online-arrow)"/>
+
+    <path class="link feedback" d="M86 759H49Q38 759 38 748V396Q38 385 49 385H86" marker-end="url(#feedback-arrow)"/>
+    <rect x="15" y="528" width="46" height="58" rx="10" fill="#e2f4ee" stroke="#b4dace"/>
+    <text class="label green" x="38" y="553" text-anchor="middle" style="font-size:16px">更新</text>
+    <text class="label green" x="38" y="574" text-anchor="middle" style="font-size:16px">观察</text>
+
+    <path class="link offline" d="M850 759H936" marker-end="url(#offline-arrow)"/>
+    <path class="link offline" d="M1038 717V691" marker-end="url(#offline-arrow)"/>
+    <path class="link offline" d="M1038 593V557" marker-end="url(#offline-arrow)"/>
+    <path class="link offline" d="M1038 460V424" marker-end="url(#offline-arrow)"/>
+    <path class="link offline" d="M936 385H850" marker-end="url(#offline-arrow)"/>
+  </g>
+
+  <g>
+    <rect x="64" y="1017" width="1096" height="35" rx="8" fill="#e8eef6"/>
+    <text class="label" x="84" y="1041">完整在线预算</text>
+    <text class="detail" x="232" y="1041">状态投影、编码与推理、建解、候选试跑、搜索、数据交换与最终复核</text>
+  </g>
+</svg>

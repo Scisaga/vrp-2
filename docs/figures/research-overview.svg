@@ -1,0 +1,193 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="920" viewBox="0 0 1200 920" role="img" aria-labelledby="title description" xml:lang="zh-CN">
+  <title id="title">vrp-2 研究目标、技术思路、预期结果与交付物</title>
+  <desc id="description">项目研究如何在有限预算内更快得到可采用的调度方案。关系表示支持初解构造与搜索决策，后续结果反馈构造策略。冻结快照用于比较求解表现，闭环班次用于验证在途恢复与履约。计划交付训练模型、求解环境、数据与轨迹、评测报告和现场变化演示。</desc>
+  <defs>
+    <linearGradient id="paper" x2="0" y2="1">
+      <stop stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#f4f7fb"/>
+    </linearGradient>
+    <linearGradient id="goal" x2="1" y2=".35">
+      <stop stop-color="#142b47"/>
+      <stop offset="1" stop-color="#19476a"/>
+    </linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="10" markerHeight="10" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0 0 10 5 0 10Z" fill="#2a62cb"/>
+    </marker>
+    <marker id="feedback-arrow" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="10" markerHeight="10" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0 0 10 5 0 10Z" fill="#137569"/>
+    </marker>
+    <marker id="section-arrow" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="10" markerHeight="10" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0 0 10 5 0 10Z" fill="#7187a5"/>
+    </marker>
+  </defs>
+  <style>
+    text {
+      font-family: "Noto Sans SC", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", system-ui, sans-serif;
+      fill: #142640;
+    }
+    .kicker { font-size: 17px; font-weight: 700; fill: #285ab2; }
+    .heading { font-size: 38px; font-weight: 700; }
+    .panel-title { font-size: 25px; font-weight: 700; }
+    .card-title { font-size: 22px; font-weight: 700; }
+    .deliverable { font-size: 20px; font-weight: 700; }
+    .detail { font-size: 17px; fill: #435b74; }
+    .emphasis { font-weight: 700; }
+    .goal-label { font-size: 19px; font-weight: 700; fill: #8ef1dc; }
+    .goal-title { font-size: 34px; font-weight: 700; fill: #ffffff; }
+    .goal-detail { font-size: 20px; fill: #dcebf9; }
+    .route-label { font-size: 15px; fill: #dcebf9; }
+    .green { fill: #075e53; }
+    .purple { fill: #583485; }
+    .method-card { fill: #ffffff; stroke: #c4d6f3; }
+    .result-card { fill: #ffffff; stroke: #badbd3; }
+    .output-card { fill: #ffffff; stroke: #daccf0; }
+    .icon { fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+    .method-icon { stroke: #2a62cb; }
+    .output-icon { stroke: #7450ac; }
+    .link { fill: none; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
+  </style>
+
+  <rect x="12" y="12" width="1176" height="896" rx="24" fill="url(#paper)" stroke="#d7e2ef"/>
+  <text class="kicker" x="56" y="53">PsiAI · vrp-2</text>
+  <text class="heading" x="56" y="98">学习式规划研究总览</text>
+  <text class="detail" x="1144" y="97" text-anchor="end">车辆路径与现场服务调度</text>
+
+  <g>
+    <rect x="56" y="126" width="1088" height="148" rx="17" fill="url(#goal)"/>
+    <text class="goal-label" x="80" y="163">研究目标</text>
+    <text class="goal-title" x="80" y="206">在有限预算内，更快获得可采用方案</text>
+    <text class="goal-detail" x="80" y="241">让现场服务在插单、改约或资源退出后恢复履约</text>
+
+    <rect x="824" y="146" width="296" height="108" rx="11" fill="#102b45" fill-opacity=".52" stroke="#6b8aa7"/>
+    <text class="route-label" x="844" y="172">在途重排示意</text>
+    <path d="M899 206 938 187H1027L1091 206" fill="none" stroke="#8eaac4" stroke-width="1.8" stroke-dasharray="4 5"/>
+    <path d="M850 206H899L943 218H1019L1091 206" fill="none" stroke="#8ef1dc" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="850" cy="206" r="5.5" fill="#8ef1dc"/>
+    <circle cx="899" cy="206" r="4.5" fill="#8ef1dc"/>
+    <path d="m971 211 7 7-7 7-7-7Z" fill="#facb8b" stroke="#102b45" stroke-width="1.2"/>
+    <circle cx="1091" cy="206" r="5.5" fill="#8ef1dc"/>
+    <text class="route-label" x="875" y="243" text-anchor="middle">已承诺段</text>
+    <text class="route-label" x="971" y="243" text-anchor="middle">新增工单</text>
+  </g>
+
+  <g>
+    <rect x="56" y="294" width="1088" height="201" rx="16" fill="#edf4ff" stroke="#c6d9f5"/>
+    <text class="panel-title" x="80" y="327">研究思路</text>
+    <text class="detail" x="1120" y="326" text-anchor="end">复用 vrp-1 的构造、搜索与评分</text>
+
+    <rect class="method-card" x="80" y="347" width="310" height="88" rx="11"/>
+    <g class="icon method-icon" transform="translate(99 358)" aria-hidden="true">
+      <path d="m7 7 10 6M7 19l10-6M5 9v8"/>
+      <circle cx="5" cy="6" r="2.5"/>
+      <circle cx="5" cy="20" r="2.5"/>
+      <circle cx="19" cy="13" r="2.5"/>
+    </g>
+    <text class="card-title" x="132" y="376">关系表示</text>
+    <text class="detail" x="100" y="402">保留任务、资源与路线关系</text>
+    <text class="detail" x="100" y="424">编码有向时距、约束与执行状态</text>
+
+    <rect class="method-card" x="444" y="347" width="310" height="88" rx="11"/>
+    <g class="icon method-icon" transform="translate(463 358)" aria-hidden="true">
+      <path d="M5 18h7l5-11h3"/>
+      <circle cx="4" cy="18" r="2.5"/>
+      <circle cx="20" cy="7" r="2.5"/>
+      <path d="M7 7h6M10 4v6"/>
+    </g>
+    <text class="card-title" x="496" y="376">初解构造</text>
+    <text class="detail" x="464" y="402">选择分组、资源和插入顺序</text>
+    <text class="detail" x="464" y="424">构造适合后续改进的起点</text>
+
+    <rect class="method-card" x="808" y="347" width="312" height="88" rx="11"/>
+    <g class="icon method-icon" transform="translate(827 358)" aria-hidden="true">
+      <path d="M3 18h6l8-12h5m-4-3 4 3-4 3M9 18h13m-4-3 4 3-4 3"/>
+    </g>
+    <text class="card-title" x="860" y="376">组织搜索</text>
+    <text class="detail" x="828" y="402">选择算子、对象、参数和预算</text>
+    <text class="detail" x="828" y="424">按价值与耗时估计调整方向</text>
+
+    <path class="link" d="M390 391H444" stroke="#2a62cb" marker-end="url(#arrow)"/>
+    <path class="link" d="M754 391H808" stroke="#2a62cb" marker-end="url(#arrow)"/>
+    <path class="link" d="M964 435V454Q964 462 956 462H607Q599 462 599 454V435" stroke="#137569" marker-end="url(#feedback-arrow)"/>
+    <rect x="672" y="449" width="219" height="27" rx="13.5" fill="#e6f6f1" stroke="#badbd3"/>
+    <text class="detail emphasis green" x="781.5" y="468" text-anchor="middle">搜索结果反馈给初解构造</text>
+  </g>
+
+  <g>
+    <rect x="56" y="516" width="1088" height="193" rx="16" fill="#edf8f5" stroke="#c2e2d9"/>
+    <text class="panel-title green" x="80" y="549">预期结果与验证</text>
+    <text class="detail" x="1120" y="548" text-anchor="end">未见场景 · 同一完整在线预算</text>
+
+    <rect class="result-card" x="80" y="566" width="510" height="91" rx="11"/>
+    <text class="card-title" x="100" y="596">更快达到可采用质量</text>
+    <rect x="487" y="576" width="89" height="27" rx="13.5" fill="#e5f4ef"/>
+    <text class="detail emphasis green" x="531.5" y="595" text-anchor="middle">冻结快照</text>
+    <text class="detail" x="100" y="623">跟踪初解质量、后续潜力和求解曲线</text>
+    <text class="detail" x="100" y="646">比较三级分数、首次达标时间和命中率</text>
+
+    <rect class="result-card" x="610" y="566" width="510" height="91" rx="11"/>
+    <text class="card-title" x="630" y="596">现场变化后恢复履约</text>
+    <rect x="1017" y="576" width="89" height="27" rx="13.5" fill="#e5f4ef"/>
+    <text class="detail emphasis green" x="1061.5" y="595" text-anchor="middle">闭环班次</text>
+    <text class="detail" x="630" y="623">在相同事件下比较未服务、迟到与改派</text>
+    <text class="detail" x="630" y="646">记录响应时间、采用结果与回退</text>
+
+    <text class="detail emphasis green" x="80" y="687">完整成本</text>
+    <text class="detail" x="165" y="687">计入投影、编码、推理、建解、候选试跑、搜索与复核，报告 CPU／GPU 和内存开销</text>
+  </g>
+
+  <g>
+    <rect x="56" y="730" width="1088" height="157" rx="16" fill="#f5f0fc" stroke="#dfd0f2"/>
+    <text class="panel-title purple" x="80" y="764">研究交付物</text>
+
+    <rect class="output-card" x="80" y="781" width="196" height="86" rx="11"/>
+    <g class="icon output-icon" transform="translate(96 793)" aria-hidden="true">
+      <rect x="2" y="2" width="20" height="16" rx="3"/>
+      <path d="m9 6-3 4 3 4m6-8 3 4-3 4"/>
+    </g>
+    <text class="deliverable" x="129" y="810">模型与权重</text>
+    <text class="detail" x="96" y="836">场景编码与策略</text>
+    <text class="detail" x="96" y="858">权重或适配器</text>
+
+    <rect class="output-card" x="291" y="781" width="196" height="86" rx="11"/>
+    <g class="icon output-icon" transform="translate(307 793)" aria-hidden="true">
+      <path d="M2 5h20M2 10h20M2 15h20"/>
+      <path d="M8 2v6m8-1v6m-6-1v6" stroke-width="2.6"/>
+    </g>
+    <text class="deliverable" x="340" y="810">求解环境</text>
+    <text class="detail" x="307" y="836">观察、动作与预算</text>
+    <text class="detail" x="307" y="858">评分与状态恢复</text>
+
+    <rect class="output-card" x="502" y="781" width="196" height="86" rx="11"/>
+    <g class="icon output-icon" transform="translate(518 793)" aria-hidden="true">
+      <ellipse cx="12" cy="5" rx="9" ry="3"/>
+      <path d="M3 5v10a9 3 0 0 0 18 0V5M3 10a9 3 0 0 0 18 0"/>
+    </g>
+    <text class="deliverable" x="551" y="810">数据与轨迹</text>
+    <text class="detail" x="518" y="836">合成场景与事件</text>
+    <text class="detail" x="518" y="858">配对分支与划分</text>
+
+    <rect class="output-card" x="713" y="781" width="196" height="86" rx="11"/>
+    <g class="icon output-icon" transform="translate(729 793)" aria-hidden="true">
+      <path d="M3 2v15h19M7 13l4-5 4 2 6-6"/>
+      <path d="M17 4h4v4"/>
+    </g>
+    <text class="deliverable" x="762" y="810">评测报告</text>
+    <text class="detail" x="729" y="836">消融与迁移结果</text>
+    <text class="detail" x="729" y="858">端到端收益与成本</text>
+
+    <rect class="output-card" x="924" y="781" width="196" height="86" rx="11"/>
+    <g class="icon output-icon" transform="translate(940 793)" aria-hidden="true">
+      <rect x="2" y="2" width="20" height="16" rx="3"/>
+      <path d="m10 6 6 4-6 4Z"/>
+    </g>
+    <text class="deliverable" x="973" y="810">现场演示</text>
+    <text class="detail" x="940" y="836">插单、改约与停运</text>
+    <text class="detail" x="940" y="858">响应、履约与改派</text>
+  </g>
+
+  <g aria-hidden="true">
+    <path class="link" d="M600 274V294" stroke="#7187a5" marker-end="url(#section-arrow)"/>
+    <path class="link" d="M600 495V516" stroke="#7187a5" marker-end="url(#section-arrow)"/>
+    <path class="link" d="M600 709V730" stroke="#7187a5" marker-end="url(#section-arrow)"/>
+  </g>
+</svg>
