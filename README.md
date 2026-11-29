@@ -8,7 +8,7 @@
 
 > **当前状态 · 2026-11-29**
 >
-> 已完成首轮冻结快照实验。学习式初解接规则搜索提高了留出集的按时交付率。启用学习移除与修复后，完整流程的交付率下降。[实验结果](docs/first-training-results.md) · [复跑命令](docs/first-training.md)
+> 首轮冻结快照实验中，学习式初解接规则搜索提高了按时交付率。启用学习移除与修复后，完整流程的交付率下降。后续将学习初解接入原生 Candidate，在 48 个新留出实例的两档时限下均提高了交付率。[首轮结果](docs/first-training-results.md) · [原生热启动对照](docs/native-warmstart.md) · [首轮复跑](docs/first-training.md)
 
 [![vrp-2 研究总览。目标是在有限预算内更快获得可采用方案，通过关系表示、初解构造和搜索联合学习，在冻结快照和闭环班次上验证，交付模型、求解环境、数据、评测报告和现场演示。](docs/figures/research-overview.svg)](docs/figures/research-overview.svg)
 
