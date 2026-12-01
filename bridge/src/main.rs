@@ -1,5 +1,7 @@
 mod input;
+mod joint;
 mod session;
+mod tail;
 
 use std::io::{self, BufRead, Write};
 use std::sync::atomic::AtomicBool;
@@ -7,10 +9,13 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use vrp_core::{Problem, SearchMonitor, SearchOptions, Solution, State, solve_observed};
+use vrp_core::{Problem, SearchMonitor, SearchOptions, SearchStrategy, Solution, State, solve_observed};
 use vrp_proto::engine::v1::SolveRequest;
 
-use crate::session::{Action, Budget, Session, Snapshot, packed, unpacked, verified};
+use crate::session::{
+    Action, Budget, Session, Snapshot, absolute_left, packed, platform_monotonic_ns, unpacked,
+    verified,
+};
 
 #[derive(Deserialize)]
 struct Request {
@@ -43,6 +48,8 @@ enum Command {
         improve: bool,
         limit: Option<u64>,
         us: Option<u64>,
+        revision: Option<u64>,
+        request_id: Option<u64>,
     },
     Snapshot,
     Restore {
@@ -62,10 +69,96 @@ enum Command {
         us: u64,
         #[serde(default)]
         from_incumbent: bool,
+        start: Option<NativeStart>,
+        deadline_ns: Option<u64>,
+        tuning: Option<NativeTuning>,
+    },
+    JointBegin {
+        seed: u64,
+    },
+    JointMenu {
+        repair: bool,
+        limit: Option<u64>,
+        us: Option<u64>,
+        deadline_ns: Option<u64>,
+    },
+    JointExecute {
+        revision: u64,
+        request_id: u64,
+        candidate: u64,
+        limit: Option<u64>,
+        us: Option<u64>,
+        deadline_ns: Option<u64>,
+    },
+    JointStats,
+    SeedShift {
+        version: String,
+        seed: u64,
+        spread: bool,
+        hints: Option<tail::ShiftHints>,
+        us: Option<u64>,
+        deadline_ns: Option<u64>,
+    },
+    RepairTail {
+        version: String,
+        seed: u64,
+        #[serde(default)]
+        rebuild: bool,
+        #[serde(default)]
+        capacity_first: bool,
+        limit: Option<u64>,
+        us: Option<u64>,
+        deadline_ns: Option<u64>,
+    },
+    TailMenu {
+        version: String,
+        max: usize,
+        us: Option<u64>,
+        deadline_ns: Option<u64>,
+    },
+    TailContext {
+        version: String,
+        request_id: u64,
+        revision: u64,
+        serial: u64,
+    },
+    TailExecute {
+        version: String,
+        request_id: u64,
+        revision: u64,
+        serial: u64,
+        order: Vec<usize>,
+        #[serde(default)]
+        reorder_preparation: bool,
+        limit: Option<u64>,
+        us: Option<u64>,
+        deadline_ns: Option<u64>,
     },
     Rank {
         scores: Vec<[i64; 3]>,
     },
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum NativeStart {
+    Original,
+    Working,
+    Incumbent,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum NativeStrategy {
+    Candidate,
+    AlphaKOpt,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeTuning {
+    strategy: NativeStrategy,
+    k_opt_depth: usize,
 }
 
 fn cpu_ns() -> Option<u64> {
@@ -106,13 +199,22 @@ fn native(
     version: &str,
     seed: u64,
     us: u64,
+    tuning: Option<NativeTuning>,
 ) -> Result<Value, String> {
     let monitor = SearchMonitor::with_history();
-    let options = SearchOptions {
+    let mut options = SearchOptions {
         time_limit: Some(Duration::from_micros(us)),
         seed,
         ..SearchOptions::default()
     };
+    if let Some(tuning) = tuning {
+        options.strategy = match tuning.strategy {
+            NativeStrategy::Candidate => SearchStrategy::Candidate,
+            NativeStrategy::AlphaKOpt => SearchStrategy::AlphaKOpt,
+        };
+        options.k_opt_depth = tuning.k_opt_depth;
+    }
+    let search_started_ns = platform_monotonic_ns();
     let result = solve_observed(
         problem,
         Some(initial),
@@ -122,7 +224,9 @@ fn native(
     )
     .map_err(|e| e.to_string())?;
     let mut out = verified(problem, &result.solution, result.score, version)?;
-    out["native"] = json!({"strategy": "Candidate", "threads": result.threads,
+    out["native"] = json!({"strategy": format!("{:?}", options.strategy), "threads": result.threads,
+        "k_opt_depth": options.k_opt_depth, "k_opt_improvements": result.k_opt_improvements,
+        "started_ns": search_started_ns, "verified_ns": platform_monotonic_ns(),
         "engine_us": result.elapsed.as_micros() as u64, "preprocessing_us": result.preprocessing.as_micros() as u64,
         "evaluated": result.evaluated_moves, "stop_reason": format!("{:?}", result.stop_reason)});
     let history: Vec<_> = monitor
@@ -174,7 +278,7 @@ fn serve_scene(
     request_id: u64,
     started: Instant,
 ) -> io::Result<()> {
-    let mut session = match Session::new(problem, version, initial) {
+    let mut session = match Session::new(problem, version, initial, request_id) {
         Ok(session) => session,
         Err(error) => return send(output, request_id, started, Err(error)),
     };
@@ -204,15 +308,123 @@ fn serve_scene(
                 improve,
                 limit,
                 us,
-            } => Ok(session.action(
-                &action,
-                commit,
-                improve,
-                &Budget::new(limit, us, started),
-                started,
-            )),
+                revision,
+                request_id,
+            } if revision.is_none_or(|expected| expected == session.revision)
+                && request_id.is_none_or(|expected| expected == session.request_id) =>
+            {
+                Ok(session.action(
+                    &action,
+                    commit,
+                    improve,
+                    &Budget::new(limit, us, started),
+                    started,
+                ))
+            }
+            Command::Act { .. } => Ok(
+                json!({"status": "stale", "reason": "stale_revision", "ticks": session.ticks,
+                "before": session.score(), "after": session.score()}),
+            ),
             Command::Snapshot => Ok(json!(session.snapshot())),
             Command::Restore { state } => session.restore(state).map(|()| Value::Null),
+            Command::JointBegin { seed } => {
+                session.joint_begin(seed);
+                Ok(Value::Null)
+            }
+            Command::JointMenu {
+                repair,
+                limit,
+                us,
+                deadline_ns,
+            } => session.joint_menu(&Budget::absolute(limit, us, deadline_ns, started), repair),
+            Command::JointExecute {
+                revision,
+                request_id,
+                candidate,
+                limit,
+                us,
+                deadline_ns,
+            } if request_id == session.request_id => session.joint_execute(
+                revision,
+                candidate,
+                &Budget::absolute(limit, us, deadline_ns, started),
+            ),
+            Command::JointExecute { .. } => {
+                Ok(json!({"status": "stale", "reason": "stale_request", "ticks": session.ticks}))
+            }
+            Command::JointStats => session.joint_stats(),
+            Command::SeedShift {
+                version: expected,
+                seed,
+                spread,
+                hints,
+                us,
+                deadline_ns,
+            } if expected == version => session.seed_shift(
+                seed,
+                spread,
+                hints,
+                &Budget::absolute(None, us, deadline_ns, started),
+            ),
+            Command::SeedShift { .. } => {
+                Err("latest execution version differs from shift seed".into())
+            }
+            Command::RepairTail {
+                version: expected,
+                seed,
+                rebuild,
+                capacity_first,
+                limit,
+                us,
+                deadline_ns,
+            } if expected == version => session.repair_tail(
+                seed,
+                &Budget::absolute(limit, us, deadline_ns, started),
+                tail::RepairOptions {
+                    rebuild,
+                    capacity_first,
+                },
+            ),
+            Command::RepairTail { .. } => {
+                Err("latest execution version differs from snapshot".into())
+            }
+            Command::TailMenu {
+                version: expected,
+                max,
+                us,
+                deadline_ns,
+            } if expected == version => {
+                session.tail_menu(max, &Budget::absolute(None, us, deadline_ns, started))
+            }
+            Command::TailContext {
+                version: expected,
+                request_id,
+                revision,
+                serial,
+            } if expected == version => session.tail_context(request_id, revision, serial),
+            Command::TailExecute {
+                version: expected,
+                request_id,
+                revision,
+                serial,
+                order,
+                reorder_preparation,
+                limit,
+                us,
+                deadline_ns,
+            } if expected == version => session.tail_execute(
+                request_id,
+                revision,
+                serial,
+                &order,
+                &Budget::absolute(limit, us, deadline_ns, started),
+                reorder_preparation,
+            ),
+            Command::TailMenu { .. }
+            | Command::TailContext { .. }
+            | Command::TailExecute { .. } => {
+                Err("latest execution version differs from tail snapshot".into())
+            }
             Command::Finish { version } => session.finish(&version),
             Command::Verify {
                 version: expected,
@@ -233,13 +445,41 @@ fn serve_scene(
                 seed,
                 us,
                 from_incumbent,
+                start,
+                deadline_ns,
+                tuning,
             } if expected == version => {
-                let start = if from_incumbent {
-                    session.incumbent_solution()
+                let working;
+                let describe = start.is_some();
+                let start_kind = start.unwrap_or(if from_incumbent {
+                    NativeStart::Incumbent
                 } else {
-                    initial
+                    NativeStart::Original
+                });
+                let (label, start) = match start_kind {
+                    NativeStart::Original => ("original", initial),
+                    NativeStart::Incumbent => ("incumbent", session.incumbent_solution()),
+                    NativeStart::Working => {
+                        working = session.working_solution();
+                        ("working", &working)
+                    }
                 };
-                native(problem, start, version, seed, us)
+                let proof = if describe {
+                    State::new(problem, start)
+                        .map(|state| packed(state.score()))
+                        .map_err(|e| e.to_string())
+                } else {
+                    Ok([0; 3])
+                };
+                let remaining =
+                    absolute_left(deadline_ns).map_or(us, |time| us.min(time.as_micros() as u64));
+                proof.and_then(|score| native(problem, start, version, seed, remaining, tuning).map(|mut result| {
+                    if describe {
+                        result["handoff"] = json!({"source": label, "score": score, "routes": start.routes,
+                            "unassigned": problem.tickets.len() - start.assigned_count()});
+                    }
+                    result
+                }))
             }
             Command::Verify { .. } | Command::Native { .. } => {
                 Err("latest execution version differs from snapshot".into())

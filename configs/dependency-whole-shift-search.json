@@ -1,0 +1,12 @@
+{
+  "fresh_seed": 883201,
+  "budget_ms": 2000,
+  "training_seed": 271,
+  "evaluation_seeds": [271, 503, 907],
+  "training": {"seed": 134273, "updates": 100, "lr": 0.025, "weight_decay": 0.03},
+  "profiles": [
+    {"name": "rebuild_candidate", "preserve_ms": 0, "repair_ms": 400, "strategy": "candidate", "k_opt_depth": 5},
+    {"name": "preserve_candidate", "preserve_ms": 120, "repair_ms": 480, "strategy": "candidate", "k_opt_depth": 5},
+    {"name": "rebuild_alpha_k_opt", "preserve_ms": 0, "repair_ms": 400, "strategy": "alpha_k_opt", "k_opt_depth": 4}
+  ]
+}

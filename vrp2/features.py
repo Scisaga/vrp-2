@@ -150,3 +150,165 @@ class SceneFeatures:
             self.reach[road, before, tloc] & self.reach[road, tloc, after], bounded_scores([slot[3] for slot in slots]),
         ])
         return a, self.tensor(features)
+
+
+DEPENDENCY_NODE, DEPENDENCY_EDGE, DEPENDENCY_LOAD = 27, 22, 8
+DEPENDENCY_ACTION, DEPENDENCY_GLOBAL = 12, 16
+
+
+class DependencyFeatures:
+    """Sparse action neighborhoods in the compiled request's index space."""
+
+    def __init__(self, request, static, device):
+        self.device = device
+        problem = request["problem"]
+        self.jobs, self.agents = problem["tickets"], problem["agents"]
+        if ([t["id"] for t in self.jobs] != static["ticket_ids"]
+                or [a["id"] for a in self.agents] != static["agent_ids"]):
+            raise ValueError("compiled task/agent index map differs from frozen request")
+        self.nt, self.na = len(self.jobs), len(self.agents)
+        self.origin = min((int(a.get("startTime", 0)) for a in self.agents), default=0)
+        self.flags = np.asarray(static["flags"], dtype=np.uint8).reshape(self.nt, self.na)
+        self.eligible = [set(row) for row in static["candidates"]]
+        weights = problem.get("weights", {})
+        hard_flags = sum(flag for name, flag in (
+            ("agentSkillsAccordWithTicketSkills", 1), ("agentQualificationLevelsMatchTicket", 2), ("sameDepo", 4)
+        ) if int(weights.get(name, {}).get("hard", 0)) > 0)
+        self.scarcity = [sum(not int(self.flags[t, a]) & hard_flags for a in row) for t, row in enumerate(self.eligible)]
+        self.edges = [[] for _ in self.jobs]
+        for name, kind in (("precedences", 0), ("related_pairs", 1)):
+            for first, second in static[name]:
+                self.edges[first].append((second, kind, 1))
+                self.edges[second].append((first, kind, -1 if kind == 0 else 1))
+        execution = problem.get("execution", {})
+        self.actual = {int(row.get("agent", 0)): row.get("initialLoad", {}).get("values", [])
+                       for row in execution.get("routes", [])}
+        rules = {int(row.get("ticket", 0)): row for row in execution.get("tickets", [])}
+        past = [0] * self.nt
+        for row in execution.get("pastDependencies", []):
+            past[int(row.get("ticket", 0))] += 1
+        self.dims = len(problem.get("capacityDimensions", []))
+        n = len(problem["locations"])
+        self.roads = [[np.frombuffer(b64decode(m[field]), dtype="<u4").reshape(n, n)
+                       for field in ("durations", "distances")] for m in problem["matrices"]]
+        self.locations = [int(job.get("location", 0)) for job in self.jobs]
+        self.earliest = [int(job.get("earliestStart", 0)) for job in self.jobs]
+        self.base = []
+        for t, job in enumerate(self.jobs):
+            first = self.earliest[t]
+            last = int(job.get("latestStart", self.origin + 72_000))
+            finish = int(job.get("latestEnd", self.origin + 72_000))
+            qualification = job.get("qualificationRequired", {})
+            rule = rules.get(t, {})
+            self.base.append([
+                self.time(first), self.time(last), self.time(finish), int(job.get("duration", 0)) / LEG_TIME,
+                (last - first) / TIME, len(job.get("skillsRequired", [])) / 4, len(qualification) / 4,
+                max(map(float, qualification.values()), default=0) / 4, bool(job.get("depotId")),
+                job.get("pinned", False), "onlyAgent" in rule, rule.get("blocked", False),
+                rule.get("auxiliary", False), past[t] / 4, "committedLatest" in rule,
+            ])
+
+    def time(self, value):
+        return max(-5.0, min(5.0, (value - self.origin) / TIME)) if value else 0.0
+
+    def road(self, matrix, first, second):
+        duration, distance = (int(table[first, second]) for table in self.roads[matrix])
+        reachable = duration < UNREACHABLE - 1
+        return (min(12, duration / LEG_TIME), min(12, distance / LENGTH), first == second, reachable)
+
+    def tensor(self, values, width=None):
+        data = np.asarray(values, dtype=np.float32)
+        if width is not None:
+            data = data.reshape((-1, width))
+        return torch.as_tensor(data, device=self.device)
+
+    def decision(self, state):
+        tasks = {row[0]: row[1:] for row in state["tickets"]}
+        agents = {row[0]: row[1:] for row in state["resources"]}
+        actions, nodes, relations, loads = [], ([], []), ([], []), ([], [])
+        recent = state.get("recent") or {}
+        before, after = recent.get("before", [0] * 3), recent.get("after", [0] * 3)
+        status = recent.get("status")
+        meta = [
+            state["unassigned"] / max(1, self.nt), state["remaining_ns"] / 5e9, state["phase"] == "repair",
+            len(state["candidates"]) / 6, state["complete"], state["failures"] / max(1, self.nt),
+            state["ticks"] / 4000, *bounded_scores(state["score"]),
+            *bounded_scores([a - b for a, b in zip(after, before)]),
+            status == "committed", status == "rejected", recent.get("kind") == "repair",
+        ]
+        for i, candidate in enumerate(state["candidates"]):
+            anchor = candidate["anchor"]
+            kind = candidate["kind"]
+            resources = dict(candidate["resources"])
+            count = len(candidate["tasks"])
+            actions.append([
+                kind == "joint", kind == "ready", kind == "repair", count / 14, len(candidate["groups"]) / 14,
+                len(candidate["displaced"]) / 7, candidate["variant"] / 5, candidate["options"] / (10 * count),
+                candidate["missing"] / 10, self.time(candidate["upper"]), self.scarcity[anchor] / max(1, self.na),
+                candidate["validated"],
+            ])
+            for ticket in candidate["tasks"]:
+                owner, start, end, prev, nxt, missing, until, due, group_owner, group, failed = tasks[ticket]
+                agent = resources[group]
+                rule, job = self.agents[agent], self.jobs[ticket]
+                route, route_end, margin, peak, prefix = agents[agent]
+                matrix = int(rule.get("matrix", 0))
+                early = self.earliest[ticket]
+                nodes[0].append([*self.base[ticket], owner is not None, self.time(start), self.time(end), prev is not None,
+                                 nxt is not None, missing / 5, self.time(until),
+                                 max(-5, min(5, (due - max(early, until)) / TIME)),
+                                 group_owner is not None, group_owner == agent, failed / 5,
+                                 self.scarcity[ticket] / max(1, self.na)])
+                nodes[1].append(i)
+                edges = self.edges[ticket] + [(other, 2, direction) for other, direction in ((prev, -1), (nxt, 1))
+                                              if other is not None]
+                for other, edge_type, direction in edges:
+                    partner = tasks.get(other)
+                    other_owner, other_start, other_end = partner[:3] if partner else (None, 0, 0)
+                    loc_a, loc_b = self.locations[ticket], self.locations[other]
+                    if direction < 0:
+                        loc_a, loc_b = loc_b, loc_a
+                    travel, distance, same, reachable = self.road(matrix, loc_a, loc_b)
+                    gap = (other_start - end if direction > 0 else start - other_end) if start and other_start else 0
+                    relation = [
+                        edge_type == 0, edge_type == 1, edge_type == 2, 0, direction, travel, distance, same,
+                        other_owner is not None, other_owner == agent, max(-5, min(5, gap / TIME)),
+                        (self.earliest[other] - early) / TIME, 0, 0, 0, 0, reachable, 0, 0, 0, 0,
+                        other in candidate["tasks"],
+                    ]
+                    relations[0].append(relation)
+                    relations[1].append(i)
+                flag = int(self.flags[ticket, agent])
+                qualification = max((float(need) - float(rule.get("qualificationLevels", {}).get(q, 0))
+                                     for q, need in job.get("qualificationRequired", {}).items()), default=0)
+                travel, distance, same, reachable = self.road(matrix, int(rule.get("startLocation", 0)),
+                                                               self.locations[ticket])
+                relations[0].append([
+                    0, 0, 0, 1, 0, travel, distance, same, owner is not None, owner == agent,
+                    self.time(route_end), (early - int(rule.get("startTime", 0))) / TIME,
+                    bool(flag & 1), bool(flag & 2), bool(flag & 4), bool(flag & 8),
+                    reachable and agent in self.eligible[ticket], margin / TIME, qualification / 4,
+                    len(route) / 24, prefix / 12, job.get("originalAgent") == agent,
+                ])
+                relations[1].append(i)
+                demand, capacity = job.get("demand", []), rule.get("capacity", [])
+                actual, tolerance = self.actual.get(agent, []), rule.get("capacityTolerancePermille", [])
+                for d in range(self.dims):
+                    q, cap, load, carried, extra = (int(row[d]) if d < len(row) else 0
+                                                   for row in (demand, capacity, peak, actual, tolerance))
+                    limit = max(1, cap * (1000 + extra) // 1000)
+                    load_type = job.get("type", 0)
+                    loads[0].append([d / max(1, self.dims - 1), np.log1p(q) / 10, np.log1p(cap) / 10,
+                                     min(5, q / limit), min(5, load / limit), min(5, carried / limit),
+                                     max(-5, (limit - load - q) / limit),
+                                     load_type in (1, "TICKET_TYPE_DELIVERY")])
+                    loads[1].append(i)
+        def group(rows, width):
+            values, index = rows
+            # Candidate rows are contiguous. Segment lengths avoid concurrent
+            # additions into the same GPU destination during forward passes.
+            lengths = np.bincount(np.asarray(index, dtype=np.intp), minlength=len(actions))
+            return self.tensor(values, width), torch.as_tensor(lengths, dtype=torch.long, device=self.device)
+        return (self.tensor(meta), self.tensor(actions, DEPENDENCY_ACTION),
+                group(nodes, DEPENDENCY_NODE), group(relations, DEPENDENCY_EDGE),
+                group(loads, DEPENDENCY_LOAD))

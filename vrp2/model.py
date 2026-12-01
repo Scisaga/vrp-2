@@ -1,5 +1,6 @@
 """有向关系编码、Qwen 文本骨干与结构化动作。"""
 
+from math import isfinite
 from time import monotonic_ns
 
 import torch
@@ -9,8 +10,9 @@ from torch.nn import functional as F
 from transformers import Qwen3_5Config
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5TextModel
 
-from .features import (GLOBAL_STEP, RESOURCE_EDGE, RESOURCE_STATIC, ROUTE_STEP, SLOT_FEATURE,
-                       TASK_EDGE, TASK_STATIC, TASK_STEP, SceneFeatures)
+from .features import (DEPENDENCY_ACTION, DEPENDENCY_EDGE, DEPENDENCY_GLOBAL, DEPENDENCY_LOAD, DEPENDENCY_NODE,
+                       GLOBAL_STEP, RESOURCE_EDGE, RESOURCE_STATIC, ROUTE_STEP, SLOT_FEATURE,
+                       TASK_EDGE, TASK_STATIC, TASK_STEP, DependencyFeatures, SceneFeatures)
 from .io import REVISION
 
 
@@ -72,7 +74,7 @@ def timed(metrics, key, function, *, gpu=False):
 
 
 class Policy(nn.Module):
-    def __init__(self, model_dir, settings, device="cuda"):
+    def __init__(self, model_dir, settings, device="cuda", *, relations=Relations):
         super().__init__()
         self.device = torch.device(device)
         self.gpu = self.device.type == "cuda"
@@ -106,9 +108,14 @@ class Policy(nn.Module):
 
         d = settings["width"]
         self.settings = settings
-        self.relations = Relations(d)
+        self.relations = relations(d)
         self.input_adapter = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, config.hidden_size))
         self.output_adapter = nn.Sequential(nn.Linear(config.hidden_size, d), nn.LayerNorm(d))
+        self.build_heads(d)
+        self.to(self.device)
+        self.qwen.eval()
+
+    def build_heads(self, d):
         self.fresh_task = mlp(d * 2 + TASK_STEP, d, d)
         self.fresh_resource = mlp(d * 3 + ROUTE_STEP, d, d)
         self.fresh_global = mlp(d + GLOBAL_STEP, d, d)
@@ -120,8 +127,6 @@ class Policy(nn.Module):
         self.remove_ticket = mlp(d * 2, d, 1)
         self.removed_repr = mlp(d * 2 + 1, d, d)
         self.preference = mlp(d, d, 1)
-        self.to(self.device)
-        self.qwen.eval()
 
     def enable_lora(self, enabled):
         for layer in self.qwen.modules():
@@ -245,3 +250,72 @@ class Frame:
             return sorted(movable[i] for i in logits.topk(k).indices.tolist())
 
         return timed(self.metrics, "heads", choose, gpu=self.policy.gpu)
+
+
+class DependencyRelations(nn.Module):
+    def __init__(self, width):
+        super().__init__()
+        self.global_ = mlp(DEPENDENCY_GLOBAL, width, width)
+        self.nodes = mlp(DEPENDENCY_NODE, width, width)
+        self.edges = mlp(DEPENDENCY_EDGE, width, width)
+        self.loads = mlp(DEPENDENCY_LOAD, width, width)
+        self.action = mlp(DEPENDENCY_ACTION + 3 * width, width, width)
+
+    def pool(self, module, rows):
+        values, lengths = rows
+        encoded = module(values)
+        sums = torch.segment_reduce(encoded, "sum", lengths=lengths, unsafe=True)
+        return sums / lengths.clamp_min(1)[:, None]
+
+    def forward(self, case, state):
+        meta, features, nodes, edges, loads = case.decision(state)
+        parts = [self.pool(module, rows) for module, rows in
+                 ((self.nodes, nodes), (self.edges, edges), (self.loads, loads))]
+        actions = self.action(torch.cat((features, *parts), dim=-1))
+        # A final pooling token has causal access to the whole menu.
+        return torch.cat((self.global_(meta)[None], actions, actions.mean(0, keepdim=True)), dim=0)
+
+
+class DependencyFrame:
+    def __init__(self, policy, hidden):
+        self.policy, self.hidden = policy, hidden
+
+    def logits(self):
+        tokens = self.policy.output_adapter(self.hidden.float())
+        choices = tokens[1:-1]
+        context = tokens[-1].expand(len(choices), -1)
+        return self.policy.preference(torch.cat((choices, context), dim=-1)).flatten()
+
+
+class DependencyPolicy(Policy):
+    def __init__(self, model_dir, settings, device="cuda"):
+        super().__init__(model_dir, settings, device, relations=DependencyRelations)
+
+    def build_heads(self, d):
+        self.preference = mlp(2 * d, d, 1)
+
+    def prepare(self, scene, static):
+        return DependencyFeatures(scene, static, self.device)
+
+    def logits(self, batch):
+        return [DependencyFrame(self, hidden).logits() for hidden in self.contexts(batch)]
+
+    @torch.inference_mode()
+    def choose(self, case, state, metrics):
+        hidden = self.contexts([(case, state)], metrics)[0]
+        metrics["head_calls"] += 1
+        values = timed(metrics, "heads", lambda: DependencyFrame(self, hidden).logits(), gpu=self.gpu)
+        result = values.float().tolist()
+        if not all(isfinite(value) for value in result):
+            raise RuntimeError("Qwen candidate head returned non-finite scores")
+        return result
+
+    def reset_memory(self):
+        if self.gpu:
+            torch.cuda.reset_peak_memory_stats(self.device)
+
+    def memory(self):
+        if not self.gpu:
+            return {}
+        return {"gpu_peak_allocated_bytes": torch.cuda.max_memory_allocated(self.device),
+                "gpu_peak_reserved_bytes": torch.cuda.max_memory_reserved(self.device)}

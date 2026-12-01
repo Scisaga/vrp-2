@@ -1,8 +1,10 @@
 use std::time::{Duration, Instant};
 
+use crate::joint::{Joint, JointSnapshot};
+use crate::tail::decision::Menu as TailMenu;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use vrp_core::eval::{Scratch, evaluate_route, route_score};
+use vrp_core::eval::{Scratch, route_score};
 use vrp_core::{Change, ConstraintId as C, Problem, Score, Solution, State, oracle};
 
 pub fn packed(s: Score) -> [i64; 3] {
@@ -19,6 +21,7 @@ pub enum Action {
     Insert { task: u32, agent: u32, at: usize },
     Remove { tasks: Vec<u32> },
     Relocate { task: u32, agent: u32, at: usize },
+    Transaction { routes: Vec<(u32, Vec<u32>)> },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -28,6 +31,8 @@ pub struct Snapshot {
     best: Vec<Vec<u32>>,
     deliverable: Option<Vec<Vec<u32>>>,
     ticks: u64,
+    #[serde(default)]
+    joint: Option<JointSnapshot>,
 }
 
 pub struct Budget {
@@ -45,21 +50,72 @@ impl Budget {
         }
     }
 
-    fn exhausted(&self, ticks: u64) -> bool {
-        ticks >= self.limit
-            || self
-                .time
-                .is_some_and(|limit| self.started.elapsed() >= limit)
+    pub fn absolute(
+        limit: Option<u64>,
+        us: Option<u64>,
+        deadline_ns: Option<u64>,
+        started: Instant,
+    ) -> Self {
+        let mut budget = Self::new(limit, us, started);
+        if let Some(left) = absolute_left(deadline_ns) {
+            let left = left + started.elapsed();
+            budget.time = Some(budget.time.map_or(left, |relative| left.min(relative)));
+        }
+        budget
     }
+
+    pub fn exhausted(&self, ticks: u64) -> bool {
+        self.stop_reason(ticks).is_some()
+    }
+
+    pub fn stop_reason(&self, ticks: u64) -> Option<&'static str> {
+        if self
+            .time
+            .is_some_and(|limit| self.started.elapsed() >= limit)
+        {
+            Some("deadline")
+        } else if ticks >= self.limit {
+            Some("evaluation_limit")
+        } else {
+            None
+        }
+    }
+}
+
+pub fn absolute_left(deadline_ns: Option<u64>) -> Option<Duration> {
+    Some(Duration::from_nanos(
+        deadline_ns?.saturating_sub(platform_monotonic_ns()?),
+    ))
+}
+
+pub fn platform_monotonic_ns() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut clock = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // Python monotonic_ns and this clock share the same origin on Linux.
+        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut clock) } == 0 {
+            return Some(clock.tv_sec as u64 * 1_000_000_000 + clock.tv_nsec as u64);
+        }
+    }
+    None
 }
 
 pub struct Session<'a> {
     version: &'a str,
+    pub request_id: u64,
     problem: &'a Problem,
     current: State<'a>,
     best: (Score, Solution),
     delivery: Option<(Score, Solution)>,
     pub ticks: u64,
+    pub revision: u64,
+    joint: Option<Joint>,
+    joint_serial: u64,
+    tail_menu: Option<TailMenu>,
+    tail_serial: u64,
 }
 
 pub fn verified(
@@ -69,7 +125,9 @@ pub fn verified(
     version: &str,
 ) -> Result<Value, String> {
     solution.validate(problem).map_err(|e| e.to_string())?;
+    let oracle_start = Instant::now();
     let evaluated = oracle::evaluate(problem, solution);
+    let oracle_ns = oracle_start.elapsed().as_nanos();
     if evaluated.score != expected {
         return Err(format!(
             "incremental score {expected} != oracle {}",
@@ -91,7 +149,7 @@ pub fn verified(
     .iter()
     .all(|&c| evaluated.total(c).amount == 0);
     Ok(json!({
-        "version": version, "oracle_ok": true, "physical_ok": physical_ok,
+        "version": version, "oracle_ok": true, "physical_ok": physical_ok, "oracle_ns": oracle_ns,
         "deliverable": physical_ok && unassigned == 0 && expected.is_feasible(),
         "score": packed(expected), "unassigned": unassigned, "routes": solution.routes,
         "constraints": totals,
@@ -101,20 +159,217 @@ pub fn verified(
 }
 
 impl<'a> Session<'a> {
+    pub fn score(&self) -> [i64; 3] {
+        packed(self.current.score())
+    }
+
+    pub fn working_solution(&self) -> Solution {
+        self.current.solution()
+    }
+
+    pub fn joint_begin(&mut self, seed: u64) {
+        self.joint_serial = self.joint.as_ref().map_or(self.joint_serial, Joint::serial);
+        let mut joint = Joint::new(self.problem, seed);
+        joint.set_serial(self.joint_serial);
+        self.joint = Some(joint);
+    }
+
+    pub fn joint_menu(&mut self, budget: &Budget, repair: bool) -> Result<Value, String> {
+        let engine = self.joint.as_mut().ok_or("start a joint session first")?;
+        let mut menu = engine.menu(&self.current, self.revision, self.ticks, budget, repair);
+        for candidate in menu["candidates"].as_array_mut().unwrap() {
+            candidate["request_id"] = json!(self.request_id);
+        }
+        Ok(menu)
+    }
+
+    pub fn joint_execute(
+        &mut self,
+        expected: u64,
+        id: u64,
+        budget: &Budget,
+    ) -> Result<Value, String> {
+        let engine = self.joint.as_mut().ok_or("start a joint session first")?;
+        let mut result = engine.execute(
+            &mut self.current,
+            self.revision,
+            expected,
+            id,
+            &mut self.ticks,
+            budget,
+        );
+        if result["status"] == "committed" {
+            self.revision += 1;
+            self.offer();
+        }
+        result["result_revision"] = json!(self.revision);
+        result["deliverable"] = json!(self.delivery.is_some());
+        Ok(result)
+    }
+
+    pub fn joint_stats(&self) -> Result<Value, String> {
+        let engine = self.joint.as_ref().ok_or("start a joint session first")?;
+        Ok(engine.stats(&self.current))
+    }
+
+    pub fn repair_tail(
+        &mut self,
+        seed: u64,
+        budget: &Budget,
+        options: crate::tail::RepairOptions,
+    ) -> Result<Value, String> {
+        let joint = self.joint.as_ref().ok_or("start a joint session first")?;
+        let before = self.current.score();
+        let previous_unassigned =
+            self.problem.tickets.len() - self.current.solution().assigned_count();
+        let repair = crate::tail::repair(
+            &mut self.current,
+            joint.tail_topology(),
+            seed,
+            budget,
+            &mut self.ticks,
+            options,
+        );
+        if !repair.commits.is_empty() {
+            self.revision += repair.commits.len() as u64;
+            self.offer();
+        }
+        Ok(json!({
+            "status": if repair.commits.is_empty() { "unchanged" } else { "committed" },
+            "before": packed(before), "after": self.score(), "unassigned_before": previous_unassigned,
+            "unassigned": self.problem.tickets.len() - self.current.solution().assigned_count(),
+            "revision": self.revision, "deliverable": self.delivery.is_some(),
+            "stop": budget.stop_reason(self.ticks), "stats": repair,
+        }))
+    }
+
+    pub fn seed_shift(
+        &mut self,
+        seed: u64,
+        spread: bool,
+        hints: Option<crate::tail::ShiftHints>,
+        budget: &Budget,
+    ) -> Result<Value, String> {
+        let joint = self.joint.as_ref().ok_or("start a joint session first")?;
+        let stats = crate::tail::seed_shift(
+            &mut self.current,
+            joint.tail_topology(),
+            seed,
+            budget,
+            &mut self.ticks,
+            hints,
+            spread,
+        )?;
+        if !stats.commits.is_empty() {
+            self.revision += 1;
+            self.offer();
+        }
+        Ok(
+            json!({"stats": stats, "score": self.score(), "deliverable": self.delivery.is_some(),
+            "unassigned": self.problem.tickets.len() - self.current.solution().assigned_count()}),
+        )
+    }
+
+    pub fn tail_menu(&mut self, max: usize, budget: &Budget) -> Result<Value, String> {
+        let joint = self.joint.as_ref().ok_or("start a joint session first")?;
+        self.tail_serial += 1;
+        let menu = TailMenu::build(
+            &self.current,
+            joint.tail_topology(),
+            (self.revision, self.tail_serial),
+            max,
+            budget,
+        );
+        let mut result = menu.describe();
+        result["request_id"] = json!(self.request_id);
+        self.tail_menu = Some(menu);
+        Ok(result)
+    }
+
+    pub fn tail_context(
+        &self,
+        request_id: u64,
+        revision: u64,
+        serial: u64,
+    ) -> Result<Value, String> {
+        let joint = self.joint.as_ref().ok_or("start a joint session first")?;
+        let menu = self
+            .tail_menu
+            .as_ref()
+            .filter(|m| m.revision == revision && m.serial == serial);
+        if self.request_id != request_id || self.revision != revision {
+            return Err("stale tail context".into());
+        }
+        let menu = menu.ok_or("stale tail context")?;
+        Ok(menu.context(&self.current, joint.tail_topology()))
+    }
+
+    pub fn tail_execute(
+        &mut self,
+        request_id: u64,
+        revision: u64,
+        serial: u64,
+        order: &[usize],
+        budget: &Budget,
+        reorder_preparation: bool,
+    ) -> Result<Value, String> {
+        let joint = self.joint.as_ref().ok_or("start a joint session first")?;
+        let menu = self
+            .tail_menu
+            .as_mut()
+            .filter(|m| m.revision == revision && m.serial == serial);
+        let Some(menu) =
+            menu.filter(|_| self.request_id == request_id && self.revision == revision)
+        else {
+            return Ok(json!({"status": "stale", "work": 0, "trials": []}));
+        };
+        let (mut result, committed, full) = menu.execute(
+            &mut self.current,
+            joint.tail_topology(),
+            order,
+            budget,
+            reorder_preparation,
+        )?;
+        self.ticks += full;
+        if committed {
+            self.revision += 1;
+            self.offer();
+        }
+        result["status"] = json!(if committed { "committed" } else { "unchanged" });
+        result["revision"] = json!(self.revision);
+        result["deliverable"] = json!(self.delivery.is_some());
+        result["score"] = json!(self.score());
+        result["unassigned"] =
+            json!(self.problem.tickets.len() - self.current.solution().assigned_count());
+        Ok(result)
+    }
+
     pub fn incumbent_solution(&self) -> &Solution {
         &self.delivery.as_ref().unwrap_or(&self.best).1
     }
 
-    pub fn new(problem: &'a Problem, version: &'a str, initial: &Solution) -> Result<Self, String> {
-        let current = State::new(problem, initial).map_err(|e| e.to_string())?;
+    pub fn new(
+        problem: &'a Problem,
+        version: &'a str,
+        initial: &Solution,
+        request_id: u64,
+    ) -> Result<Self, String> {
+        let mut current = State::new(problem, initial).map_err(|e| e.to_string())?;
+        current.enable_profiling();
         let score = current.score();
         let mut session = Self {
             version,
+            request_id,
             problem,
             current,
             best: (score, initial.clone()),
             delivery: None,
             ticks: 0,
+            revision: 0,
+            joint: None,
+            joint_serial: 0,
+            tail_menu: None,
+            tail_serial: 0,
         };
         session.offer();
         Ok(session)
@@ -163,16 +418,15 @@ impl<'a> Session<'a> {
             .map(|r| r.locked_prefix.len())
             .collect();
         json!({"version": self.version, "candidates": p.candidates, "flags": p.static_flags,
-            "prefix": prefix, "ticket_ids": p.ticket_ids, "agent_ids": p.agent_ids})
+            "prefix": prefix, "ticket_ids": p.ticket_ids, "agent_ids": p.agent_ids,
+            "precedences": p.precedences, "related_pairs": p.related_pairs,
+            "precedence_enabled": !p.weights.get(C::RefTicketAfterDepTicket).is_zero(),
+            "related_enabled": !p.weights.get(C::RelationTicketsSameAgent).is_zero()})
     }
 
     pub fn view(&self) -> Value {
         let p = self.problem;
         let current = self.current.solution();
-        // 路线级推时无法看到异车前置，直接读取完整推时的站点时刻。
-        let scheduled = self
-            .has_time_dependencies()
-            .then(|| oracle::evaluate(p, &current));
         let mut scratch = Scratch::new(p.dims);
         let details: Vec<_> = current
             .routes
@@ -180,28 +434,14 @@ impl<'a> Session<'a> {
             .enumerate()
             .map(|(a, r)| {
                 let a = a as u32;
-                let exact = scheduled
-                    .as_ref()
-                    .and_then(|e| e.routes.iter().find(|route| route.agent == a));
-                let (stops, peak) = if let Some(route) = exact {
-                    (
-                        route
-                            .stops
-                            .iter()
-                            .map(|stop| [stop.arrival, stop.start, stop.end])
-                            .collect(),
-                        route.peak_load.as_slice(),
-                    )
-                } else {
-                    let mut stops = Vec::with_capacity(r.len());
-                    evaluate_route(p, a, r, &mut scratch, |_, arrival, start, end| {
-                        stops.push([arrival, start, end])
+                let mut stops = Vec::with_capacity(r.len());
+                self.current
+                    .observe_route(a, &mut scratch, |_, arrival, start, end| {
+                        stops.push([arrival, start, end]);
                     });
-                    (stops, scratch.peak())
-                };
                 let s = self.current.summary(a);
                 let margin = p.agents[a as usize].end_time.map(|end| end - s.end_time);
-                json!({"stops": stops, "peak": peak, "margin": margin, "end": s.end_time,
+                json!({"stops": stops, "peak": scratch.peak(), "margin": margin, "end": s.end_time,
                 "travel_s": s.travel_time, "travel_m": s.travel_distance,
                 "score": packed(route_score(p, a, s))})
             })
@@ -210,12 +450,19 @@ impl<'a> Session<'a> {
         let best = self.delivery.as_ref().unwrap_or(&self.best);
         json!({"routes": current.routes, "details": details, "score": packed(self.current.score()),
             "best_score": packed(best.0), "best_unassigned": p.tickets.len() - best.1.assigned_count(),
-            "deliverable": self.delivery.is_some(), "unassigned": unassigned, "ticks": self.ticks})
+            "deliverable": self.delivery.is_some(), "unassigned": unassigned, "ticks": self.ticks,
+            "timing_blocked": self.current.timing_blocked()})
     }
 
     pub fn restart(&mut self) -> Result<(), String> {
         let (_, incumbent) = self.delivery.as_ref().unwrap_or(&self.best);
         self.current = State::new(self.problem, incumbent).map_err(|e| e.to_string())?;
+        self.current.enable_profiling();
+        self.revision += 1;
+        self.tail_menu = None;
+        if let Some(engine) = self.joint.as_mut() {
+            engine.reset_menu();
+        }
         Ok(())
     }
 
@@ -226,6 +473,10 @@ impl<'a> Session<'a> {
             best: self.best.1.routes.clone(),
             deliverable: self.delivery.as_ref().map(|(_, s)| s.routes.clone()),
             ticks: self.ticks,
+            joint: self
+                .joint
+                .as_ref()
+                .map(|engine| engine.snapshot(self.revision)),
         }
     }
 
@@ -239,13 +490,14 @@ impl<'a> Session<'a> {
             let score = State::new(p, &solution).map_err(|e| e.to_string())?.score();
             Ok((score, solution))
         };
-        let current = State::new(
+        let mut current = State::new(
             p,
             &Solution {
                 routes: value.current,
             },
         )
         .map_err(|e| e.to_string())?;
+        current.enable_profiling();
         let best = restore(value.best)?;
         let delivery = value.deliverable.map(restore).transpose()?;
         if current.score() > best.0 || delivery.as_ref().is_some_and(|(score, _)| *score > best.0) {
@@ -255,6 +507,12 @@ impl<'a> Session<'a> {
         self.best = best;
         self.delivery = delivery;
         self.ticks = value.ticks;
+        self.revision += 1;
+        self.tail_menu = None;
+        self.joint_serial = self.joint.as_ref().map_or(self.joint_serial, Joint::serial);
+        self.joint = value
+            .joint
+            .map(|snapshot| Joint::restore(p, snapshot, self.revision, self.joint_serial));
         Ok(())
     }
 
@@ -273,19 +531,25 @@ impl<'a> Session<'a> {
         let start_ticks = self.ticks;
         let before = self.current.score();
         let mut slots = Vec::new();
-        for &agent in &p.candidates[t as usize] {
+        let mut reason = None;
+        let mut cyclic_trial = false;
+        'agents: for &agent in &p.candidates[t as usize] {
             let mut route = self.current.route(agent).to_vec();
             for at in p.execution.routes[agent as usize].locked_prefix.len()..=route.len() {
-                if budget.exhausted(self.ticks) {
-                    return Ok(
-                        json!({"status": "budget_exhausted", "slots": [], "evaluated": self.ticks - start_ticks, "ticks": self.ticks}),
-                    );
+                if let Some(stop) = budget.stop_reason(self.ticks) {
+                    reason = Some(stop);
+                    break 'agents;
                 }
                 route.insert(at, t);
+                if !p.execution.permits_route(agent, &route) {
+                    route.remove(at);
+                    continue;
+                }
                 let score = self.current.evaluate(Change {
                     routes: &[(agent, &route)],
                 });
                 self.ticks += 1;
+                cyclic_trial |= self.current.trial_timing_blocked();
                 route.remove(at);
                 if score > before {
                     slots.push((agent, at, packed(score), packed(score - before)));
@@ -294,7 +558,10 @@ impl<'a> Session<'a> {
         }
         slots.sort_by_key(|slot| std::cmp::Reverse(unpacked(slot.2)));
         Ok(
-            json!({"status": "trial", "slots": slots, "evaluated": self.ticks - start_ticks, "ticks": self.ticks}),
+            json!({"status": if reason.is_some() { "budget_exhausted" } else { "trial" },
+                "complete": reason.is_none(), "reason": reason, "slots": slots, "cyclic_trial": cyclic_trial,
+                "revision": self.revision, "request_id": self.request_id,
+                "evaluated": self.ticks - start_ticks, "ticks": self.ticks}),
         )
     }
 
@@ -309,6 +576,41 @@ impl<'a> Session<'a> {
         };
         let mut edits = std::collections::BTreeMap::new();
         match *action {
+            Action::Transaction { ref routes } => {
+                let edited: std::collections::BTreeSet<_> =
+                    routes.iter().map(|(a, _)| *a).collect();
+                if edited.len() != routes.len()
+                    || edited.iter().any(|&a| a as usize >= p.agents.len())
+                {
+                    return Err("unknown_or_duplicate_agent");
+                }
+                let mut seen = std::collections::BTreeSet::new();
+                for (a, route) in routes {
+                    for &t in route {
+                        let original = assigned(t)?;
+                        if !seen.insert(t) {
+                            return Err("duplicate_ticket");
+                        }
+                        if original.is_some_and(|source| !edited.contains(&source)) {
+                            return Err("source_route_missing");
+                        }
+                        if original != Some(*a)
+                            && (!p.candidates[t as usize].contains(a)
+                                || original.is_some() && self.fixed(t))
+                        {
+                            return Err("ineligible_or_protected_ticket");
+                        }
+                    }
+                }
+                if edited
+                    .iter()
+                    .flat_map(|&a| self.current.route(a))
+                    .any(|t| self.fixed(*t) && !seen.contains(t))
+                {
+                    return Err("protected_ticket");
+                }
+                edits.extend(routes.iter().cloned());
+            }
             Action::Remove { ref tasks } => {
                 let mut seen = std::collections::BTreeSet::new();
                 for &task in tasks {
@@ -439,6 +741,7 @@ impl<'a> Session<'a> {
         self.ticks += 1;
         let changed = routes.iter().all(|&(a, r)| self.current.route(a) == r);
         if changed {
+            self.revision += 1;
             self.offer();
             feedback("committed", "", proposed, after, &affected, self.ticks)
         } else {
@@ -459,6 +762,9 @@ impl<'a> Session<'a> {
         }
         let (score, solution) = self.delivery.as_ref().unwrap_or(&self.best);
         let mut result = verified(self.problem, solution, *score, version)?;
+        if self.joint.is_none() {
+            result.as_object_mut().unwrap().remove("oracle_ns");
+        }
         result["best_raw_score"] = json!(packed(self.best.0));
         result["ticks"] = json!(self.ticks);
         Ok(result)

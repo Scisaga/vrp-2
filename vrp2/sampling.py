@@ -98,7 +98,6 @@ def branch(ep, rng):
             ep.roles, ep.rule = (False, False), "random"
             ep.rng.seed(paired_seed)
             ep.reset_order()
-            ep.blocked.update(root["blocked"])
             ep.limit, ep.round_limit = ep.ticks + settings["branch_ticks"], target_round
             feedback, _ = ep.step(action)
             if feedback["status"] != "committed":
@@ -191,3 +190,253 @@ def collect(run, cfg, edition, collector, policy=None, jobs=1):
     write(summary_path, {**totals, "rows": results, "collector": collector, "followup": FOLLOWUP})
     print(f"collect {edition}: {totals}", flush=True)
     return totals
+
+
+def dependency_identity(candidate):
+    from .episode import as_tuple
+
+    return tuple(as_tuple(candidate[field]) for field in ("kind", "anchor", "tasks", "resources", "variant", "displaced"))
+
+
+def dependency_rank(rows):
+    # Timing at millisecond resolution avoids labelling IPC jitter as a
+    # different scheduling outcome. Failures share the primary label.
+    def rank(row):
+        if not row["delivered"]:
+            return (0,)
+        return 1, -(row["first_candidate_ns"] // 2_000_000), *row["score"]
+
+    values = [rank(row) for row in rows]
+    order = {key: i for i, key in enumerate(sorted(set(values), reverse=True))}
+    return [order[key] for key in values]
+
+
+def dependency_branch(bridge, version, cfg, state, root, choices, seed, horizon_ms):
+    from . import dependency as dep
+
+    settings = {**cfg["measurement"], "construction_fraction": cfg["sampling"]["construction_fraction"]}
+    release_identities = [dependency_identity(state["candidates"][i]) for i in choices]
+    rows = []
+    for identity in release_identities:
+        bridge.call("restore", state=root)
+        started = monotonic_ns()
+        deadline = started + horizon_ms * 1_000_000
+        native_cutoff = deadline - 12_000_000
+        stage_cutoff = min(native_cutoff, started + int(horizon_ms * 1_000_000 * settings["construction_fraction"]))
+        observation = dep.menu(bridge, stage_cutoff, state["phase"] == "repair")
+        candidate = next((c for c in observation["candidates"] if dependency_identity(c) == identity), None)
+        if candidate is None:
+            raise RuntimeError("counterfactual did not restore a comparable joint menu")
+        head = dep.execute(bridge, candidate, stage_cutoff)
+        last = head
+        first = verified = None
+        if not head["deliverable"]:
+            after, _, _ = dep.construct(bridge, settings, stage_cutoff, started, first_decision=False, trace=False)
+            last = after or head
+        if last["deliverable"]:
+            first = last.get("ns", monotonic_ns() - started)
+            terminal = bridge.call("finish", version=version)
+            verified = monotonic_ns() - started
+        else:
+            entry, terminal = dep.native(bridge, version, seed, native_cutoff, "working")
+            first, verified = dep.outcomes(terminal, True, entry, first, verified, started)
+        encoded = dep.encoded(terminal)
+        elapsed = monotonic_ns() - started
+        delivered = terminal["deliverable"] and elapsed <= deadline - started
+        rows.append({"action": candidate, "feedback": head, "delivered": delivered,
+                     "first_candidate_ns": (first if first is not None else verified) if terminal["deliverable"] else None,
+                     "first_verified_ns": verified, "score": terminal["score"], "unassigned": terminal["unassigned"],
+                     "violations": dep.hard_breakdown(state["weights"], terminal["constraints"]),
+                     "cost_ns": elapsed, "ticks": last["ticks"] - root["ticks"], "reply_bytes": len(encoded),
+                     "native": terminal.get("native")})
+    bridge.call("restore", state=root)
+    return rows
+
+
+def collect_dependency(run, cfg, edition, collector, *, policy=None, sizes=None):
+    from collections import defaultdict
+
+    from . import dependency as dep
+    from .dependency_scenes import permute_frozen
+
+    settings = cfg["sampling"]
+    rows = read(run / "split.json")["groups"]["train"]
+    rows = [row for row in rows if sizes is None or row["batches"] in sizes]
+    history = []
+    lineage = {"action": dep.ACTIONS, "feature": dep.FEATURES, "followup": dep.FOLLOWUP,
+               "collector": collector, "sampling": digest(settings)}
+    for row in rows:
+        output = run / "labels" / edition / f"{row['key']}.json.gz"
+        if output.exists():
+            label = read(output)
+            if label["lineage"] != lineage or label["source_version"] != row["version"]:
+                raise ValueError("incompatible saved dependency labels")
+            history.append(label["summary"])
+            continue
+        started = monotonic_ns()
+        original = read(run / row["file"])
+        if digest(original["frozen_request"]) != row["version"]:
+            raise ValueError("train request changed")
+        mapping_seed = int(digest([row["seed"], edition, "permutation"])[:16], 16)
+        rng = random.Random(mapping_seed)
+        scene, _ = permute_frozen(original, random.Random(mapping_seed))
+        frozen, version = scene["frozen_request"], scene["version"]
+        nt = len(frozen["problem"]["tickets"])
+        trajectory_seed = rng.getrandbits(63)
+        captures = {}
+        samples = []
+        metrics = defaultdict(int)
+        all_committed = 0
+        with Bridge() as bridge:
+            static = bridge.call("load_frozen", request=frozen, version=version)
+            bridge.call("joint_begin", seed=trajectory_seed)
+            case = None if policy is None else policy.prepare(frozen, static)
+            parent_start = monotonic_ns()
+            parent_cutoff = parent_start + 2_000_000_000
+            def capture(view, recent, repair, scores):
+                remaining = view["unassigned"] / nt
+                phase = "repair" if repair else "construct"
+                # Capture empty, middle and tail. Distinct repair slots require
+                # a move recipe in the actual shared candidate menu.
+                is_repair = any(c["kind"] == "repair" for c in view["candidates"])
+                bucket = ("repair", int(remaining > .18)) if repair and is_repair else (
+                    "construct", sum(remaining <= mark for mark in (.90, .68, .40, .15)))
+                if bucket not in captures and len(captures) < settings["states_per_root"] + 1:
+                    horizon = settings["rollout_ms"][(len(captures) + row["seed"]) % len(settings["rollout_ms"])]
+                    if row["batches"] == 120 and remaining > .32:
+                        horizon = 2000
+                    value = {**view, "recent": recent, "remaining_ns": int(horizon * 1e6 * settings["construction_fraction"]),
+                             "phase": phase, "weights": frozen["problem"]["weights"]}
+                    captures[bucket] = (value, bridge.call("snapshot"), horizon, scores)
+            _, trail, stage = dep.construct(bridge, cfg["measurement"], parent_cutoff, parent_start,
+                                           policy=policy, case=case, metrics=metrics, step_hook=capture)
+            all_committed = sum(t["status"] == "committed" for t in trail)
+            for value, snapshot, horizon, scores in captures.values():
+                menu = value["candidates"]
+                wanted = [0]
+                if scores is not None:
+                    wanted.append(max(range(len(scores)), key=scores.__getitem__))
+                repair = next((i for i, c in enumerate(menu) if c["kind"] == "repair"), None)
+                if repair is not None:
+                    wanted.append(repair)
+                other = list(range(len(menu)))
+                rng.shuffle(other)
+                choices = list(dict.fromkeys([*wanted, *other]))[:settings["comparison_candidates"]]
+                if len(choices) < 2:
+                    continue
+                paired_seed = rng.getrandbits(63)
+                outcomes = dependency_branch(bridge, version, cfg, value, snapshot, choices, paired_seed, horizon)
+                observation = {k: v for k, v in value.items() if k != "weights"}
+                observation["candidates"] = [menu[i] for i in choices]
+                samples.append({"state": observation, "snapshot": snapshot, "choices": choices,
+                                "alternatives": outcomes, "ranks": dependency_rank(outcomes),
+                                "rollout": {"policy": dep.FOLLOWUP, "seed": paired_seed, "budget_ms": horizon}})
+            bridge.call("close")
+        summary = {"group": row["key"], "batches": row["batches"], "labels": len(samples),
+                   "primary_non_ties": sum(len(set(s["ranks"])) > 1 for s in samples),
+                   "branches": sum(len(s["alternatives"]) for s in samples),
+                   "delivered_branches": sum(a["delivered"] for s in samples for a in s["alternatives"]),
+                   "by_phase": {p: sum(s["state"]["phase"] == p for s in samples) for p in dep.PHASES},
+                   "repair_branches": sum(a["action"]["kind"] == "repair" for s in samples for a in s["alternatives"]),
+                   "committed_repair_branches": sum(a["action"]["kind"] == "repair" and a["feedback"]["status"] == "committed"
+                                                    for s in samples for a in s["alternatives"]),
+                   "parent_committed": all_committed, "parent_qwen_calls": metrics["head_calls"], "parent_end": stage,
+                   "elapsed_ns": monotonic_ns() - started}
+        write(output, {"lineage": lineage, "source_file": row["file"], "source_version": row["version"],
+                       "version": version, "mapping_seed": mapping_seed, "static": static, "groups": samples,
+                       "trajectory_seed": trajectory_seed, "summary": summary})
+        history.append(summary)
+        print(f"{edition} {row['key']}: {summary['labels']} states, {summary['primary_non_ties']} primary differences",
+              flush=True)
+    write(run / "labels" / edition / "summary.json", {"lineage": lineage, "rows": history})
+    return history
+
+
+def collect_dependency_focus(run, cfg, collector):
+    """Controlled training rollouts with a few cold stops removed from a certified shift."""
+    from . import dependency as dep
+    from .dependency_scenes import permute_frozen
+
+    settings = cfg["sampling"]
+    lineage = {"action": dep.ACTIONS, "feature": dep.FEATURES, "followup": dep.FOLLOWUP,
+               "collector": collector, "sampling": digest(settings), "source": "training-certificate-rollback-v1"}
+    summaries = []
+    for row in read(run / "split.json")["groups"]["train"]:
+        if row["batches"] < 64:
+            continue
+        path = run / "labels/focus" / f"{row['key']}.json.gz"
+        if path.exists():
+            saved = read(path)
+            if saved["lineage"] != lineage or saved["source_version"] != row["version"]:
+                raise ValueError("focused repair label lineage differs")
+            summaries.append(saved["summary"])
+            continue
+        original = read(run / row["file"])
+        certificate = read(run / "certificates" / f"{row['key']}.json.gz")
+        if digest(certificate) != row["certificate_sha256"] or certificate["version"] != row["version"]:
+            raise ValueError("training certificate differs from the split")
+        mapping_seed = int(digest([row["seed"], "focus"])[:16], 16)
+        rng = random.Random(mapping_seed)
+        source_routes = certificate["witnesses"][0]["routes"]
+        original["frozen_request"]["initialSolution"] = {
+            "routes": [{"agent": a, "tickets": route} for a, route in enumerate(source_routes)]}
+        remapped, _ = permute_frozen(original, random.Random(mapping_seed))
+        frozen = remapped["frozen_request"]
+        witness = frozen.pop("initialSolution")["routes"]
+        version = digest(frozen)
+        related = {}
+        for edge in frozen["problem"]["relatedPairs"]:
+            related.setdefault(edge["first"], []).append(edge["second"])
+        groups = list(related)
+        rng.shuffle(groups)
+        samples = []
+        started = monotonic_ns()
+        with Bridge() as bridge:
+            for it in range(settings["focused_repair_states"]):
+                anchors = groups[2 * it:2 * it + 2]
+                removed = {t for anchor in anchors for t in related[anchor][1:]}
+                partial = {"routes": [{"agent": r["agent"], "tickets": [t for t in r["tickets"] if t not in removed]}
+                                      for r in witness]}
+                request = {**frozen, "initialSolution": partial}
+                rollout_version = digest(request)
+                static = bridge.call("load_frozen", version=rollout_version, request=request)
+                root_check = bridge.call("finish", version=rollout_version)
+                if root_check["unassigned"] != len(removed) or dep.hard_breakdown(
+                    frozen["problem"]["weights"], root_check["constraints"]
+                ):
+                    raise RuntimeError("controlled rollback added a conflict before sampling")
+                bridge.call("joint_begin", seed=rng.getrandbits(63))
+                state = dep.menu(bridge, monotonic_ns() + 1_000_000_000, repair=True)
+                horizon = cfg["budgets_ms"][it % len(cfg["budgets_ms"])]
+                if len(state["candidates"]) >= 2:
+                    candidates = state["candidates"]
+                    repair = next((j for j, c in enumerate(candidates) if c["kind"] == "repair"), 0)
+                    ordinary = next((j for j, c in enumerate(candidates) if c["kind"] == "joint"), 0)
+                    other = list(range(len(candidates)))
+                    rng.shuffle(other)
+                    choices = list(dict.fromkeys([repair, ordinary, *other]))[:settings["comparison_candidates"]]
+                    state.update(recent=None, phase="repair", weights=frozen["problem"]["weights"],
+                                 remaining_ns=int(horizon * 1e6 * settings["construction_fraction"]))
+                    snapshot = bridge.call("snapshot")
+                    seed = rng.getrandbits(63)
+                    outcomes = dependency_branch(bridge, rollout_version, cfg, state, snapshot, choices, seed, horizon)
+                    state.pop("weights")
+                    state["candidates"] = [candidates[i] for i in choices]
+                    samples.append({"state": state, "snapshot": snapshot, "choices": choices,
+                                    "alternatives": outcomes, "ranks": dependency_rank(outcomes),
+                                    "rollout": {"policy": dep.FOLLOWUP, "seed": seed, "budget_ms": horizon,
+                                                "version": rollout_version}})
+                bridge.call("close")
+        summary = {"group": row["key"], "labels": len(samples),
+                   "primary_non_ties": sum(len(set(s["ranks"])) > 1 for s in samples),
+                   "branches": sum(len(s["alternatives"]) for s in samples),
+                   "delivered_branches": sum(a["delivered"] for s in samples for a in s["alternatives"]),
+                   "committed_repair_branches": sum(a["action"]["kind"] == "repair" and a["feedback"]["status"] == "committed"
+                                                    for s in samples for a in s["alternatives"]),
+                   "elapsed_ns": monotonic_ns() - started}
+        write(path, {"lineage": lineage, "source_file": row["file"], "source_version": row["version"], "version": version,
+                     "mapping_seed": mapping_seed, "static": static, "groups": samples, "summary": summary})
+        summaries.append(summary)
+        print(f"focus {row['key']}: {summary['labels']} states, {summary['primary_non_ties']} primary differences", flush=True)
+    write(run / "labels/focus/summary.json", {"lineage": lineage, "rows": summaries})
+    return summaries

@@ -19,12 +19,14 @@ METHODS = ("native", "rule", "learned")
 LABELS = {"native": "原生默认", "rule": "规则初解", "learned": "学习初解"}
 
 
-def request(bridge, cfg, scene_path, method, seed, budget_s, model=None, rule="random"):
+def request(bridge, cfg, scene_path, method, seed, budget_s, model=None, rule="random", *, repair=None):
     import torch
 
     from vrp2.evaluation import memory
 
     learned = method == "learned"
+    if repair is not None and (not learned or repair not in ("rule", "learned")):
+        raise ValueError("the paired repair comparison requires a learned initial solution")
     if learned and model.gpu:
         torch.cuda.reset_peak_memory_stats()
     bridge.reset_timing()
@@ -40,8 +42,9 @@ def request(bridge, cfg, scene_path, method, seed, budget_s, model=None, rule="r
     if method == "native":
         open_scene(bridge, scene)
     else:
-        episode = Episode(bridge, scene, cfg, seed, "B" if learned else "A", model,
-                          started=started, deadline=deadline, rule=rule, rounds=0)
+        mode = "D" if repair == "learned" else "B" if learned else "A"
+        episode = Episode(bridge, scene, cfg, seed, mode, model,
+                          started=started, deadline=deadline, rule=rule, rounds=int(repair is not None))
         warm = episode.run()
         actions, contexts = episode.trace, episode.context_refs
 
@@ -80,6 +83,9 @@ def request(bridge, cfg, scene_path, method, seed, budget_s, model=None, rule="r
            "gpu_stream_ns": sum(v for k, v in warm_metrics.items() if k.endswith("_gpu_ns")),
            "gpu_peak_allocated_bytes": peak, "process_memory": {"supervisor": memory(os.getpid()), "worker": memory(bridge.process.pid)},
            "timing": dict(bridge.timing), "deliverable_on_time": terminal["deliverable"] and elapsed <= time_limit}
+    if repair is not None:
+        row["repair_policy"] = repair
+        row["rounds"] = warm["rounds"]
     return {"row": row, "construction_actions": actions, "contexts": contexts, "rule": rule if method == "rule" else None}
 
 

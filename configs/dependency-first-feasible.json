@@ -1,0 +1,25 @@
+{
+  "seed": 862092,
+  "cities": ["shanghai", "chongqing", "chengdu"],
+  "train_batches": [8, 16, 32, 64, 120],
+  "validation_batches": [32, 120],
+  "test_roots_per_city": 4,
+  "budgets_ms": [2000, 5000],
+  "seeds": [271, 503, 907],
+  "measurement": {
+    "construction_fraction": 0.55,
+    "reserve_ms": 45,
+    "decision_interval": 6,
+    "minimum_model_ms": 28,
+    "repair_after_rejections": 3
+  },
+  "sampling": {
+    "comparison_candidates": 3,
+    "states_per_root": 6,
+    "rollout_ms": [250, 450],
+    "construction_fraction": 0.65,
+    "focused_repair_states": 2
+  },
+  "policy": {"width": 64, "rank": 16},
+  "training": {"initial_updates": 80, "self_updates": 48, "batch": 2, "new_lr": 0.0003, "adapter_lr": 0.0001}
+}

@@ -1,0 +1,10 @@
+{
+  "seed": 477138,
+  "cities": ["shanghai", "chongqing", "chengdu"],
+  "train_batches": [],
+  "validation_batches": [],
+  "test_roots_per_city": 4,
+  "budgets_ms": [2000, 5000],
+  "seeds": [271, 503, 907],
+  "tail_fraction": 0.95
+}

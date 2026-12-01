@@ -9,6 +9,7 @@
 /exports/
 /logs/
 /models/
+/output/
 /outputs/
 /checkpoints/
 /runs/

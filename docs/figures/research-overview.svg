@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="920" viewBox="0 0 1200 920" role="img" aria-labelledby="title description" xml:lang="zh-CN">
   <title id="title">vrp-2 研究目标、技术思路、预期结果与交付物</title>
-  <desc id="description">项目研究如何在有限预算内更快得到可采用的调度方案。关系表示支持初解构造与搜索决策，后续结果反馈构造策略。冻结快照用于比较求解表现，闭环班次用于验证在途恢复与履约。计划交付训练模型、求解环境、数据与轨迹、评测报告和现场变化演示。</desc>
+  <desc id="description">项目比较首份可行解的用时、达到同等质量的用时，以及相同时间能交付的最佳可采用质量。关系表示支持初解构造与搜索决策，后续结果反馈构造策略。冻结快照用于比较求解表现，闭环班次用于验证在途恢复与履约。</desc>
   <defs>
     <linearGradient id="paper" x2="0" y2="1">
       <stop stop-color="#ffffff"/>
@@ -55,8 +55,8 @@
   <g>
     <rect x="56" y="126" width="1088" height="148" rx="17" fill="url(#goal)"/>
     <text class="goal-label" x="80" y="163">研究目标</text>
-    <text class="goal-title" x="80" y="206">在有限预算内，更快获得可采用方案</text>
-    <text class="goal-detail" x="80" y="241">让现场服务在插单、改约或资源退出后恢复履约</text>
+    <text class="goal-title" x="80" y="206">更快找到可行解，更早达到同等质量</text>
+    <text class="goal-detail" x="80" y="241">在相同的完整请求时限内，能否交付质量更优的方案？</text>
 
     <rect x="824" y="146" width="296" height="108" rx="11" fill="#102b45" fill-opacity=".52" stroke="#6b8aa7"/>
     <text class="route-label" x="844" y="172">在途重排示意</text>
@@ -118,11 +118,11 @@
     <text class="detail" x="1120" y="548" text-anchor="end">未见场景 · 同一完整在线预算</text>
 
     <rect class="result-card" x="80" y="566" width="510" height="91" rx="11"/>
-    <text class="card-title" x="100" y="596">更快达到可采用质量</text>
+    <text class="card-title" x="100" y="596">首份可行解与后续改进</text>
     <rect x="487" y="576" width="89" height="27" rx="13.5" fill="#e5f4ef"/>
     <text class="detail emphasis green" x="531.5" y="595" text-anchor="middle">冻结快照</text>
-    <text class="detail" x="100" y="623">跟踪初解质量、后续潜力和求解曲线</text>
-    <text class="detail" x="100" y="646">比较三级分数、首次达标时间和命中率</text>
+    <text class="detail" x="100" y="623">固定质量门槛，比较达标用时与命中率</text>
+    <text class="detail" x="100" y="646">固定完整时限，比较可采用方案的三级评分</text>
 
     <rect class="result-card" x="610" y="566" width="510" height="91" rx="11"/>
     <text class="card-title" x="630" y="596">现场变化后恢复履约</text>

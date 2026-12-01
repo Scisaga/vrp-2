@@ -310,3 +310,183 @@ def train(run, cfg, model_dir, device):
     write(run / "selected.json", selected)
     print(f"selected {selected['stage']}: hits={hits}, rank sums={totals}", flush=True)
     return selected
+
+
+def dependency_compatibility(cfg, source):
+    from . import dependency as dep
+
+    return {"model": MODEL, "revision": REVISION, "base_sha256": MODEL_SHA256,
+            "engine_revision": source["engine_revision"], "engine_hash": source["engine_hash"],
+            "features": dep.FEATURES, "actions": dep.ACTIONS, "followup": dep.FOLLOWUP, "policy": cfg["policy"]}
+
+
+def init_dependency_model(model_dir, cfg, device):
+    from .model import DependencyPolicy
+
+    torch.set_num_threads(1)
+    torch.manual_seed(cfg["seed"])
+    np.random.seed(cfg["seed"])
+    return DependencyPolicy(model_dir, cfg["policy"], device)
+
+
+def load_dependency_model(model_dir, cfg, device, checkpoint, source):
+    contents = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    if contents["compatibility"] != dependency_compatibility(cfg, source) or not contents["complete"]:
+        raise ValueError("incompatible or incomplete dependency checkpoint")
+    policy = init_dependency_model(model_dir, cfg, device)
+    if contents["targets"] != policy.targets:
+        raise ValueError("dependency LoRA target list differs")
+    policy.load_extra(contents["parameters"])
+    return policy.eval()
+
+
+class DependencyCorpus:
+    def __init__(self, run, cfg, editions, policy):
+        from . import dependency as dep
+        from .dependency_scenes import permute_frozen
+
+        self.groups = {}
+        manifest = {row["file"]: row["version"] for row in read(run / "split.json")["groups"]["train"]}
+        self.counts = {}
+        for edition in editions:
+            groups = defaultdict(list)
+            counts = defaultdict(int)
+            for path in sorted((run / "labels" / edition).glob("*.json.gz")):
+                label = read(path)
+                lineage = label["lineage"]
+                if ((lineage["feature"], lineage["action"], lineage["followup"], lineage["sampling"])
+                        != (dep.FEATURES, dep.ACTIONS, dep.FOLLOWUP, digest(cfg["sampling"]))
+                        or manifest.get(label["source_file"]) != label["source_version"]):
+                    raise ValueError("dependency labels differ from training lineage or split")
+                original = read(run / label["source_file"])
+                permuted, _ = permute_frozen(original, random.Random(label["mapping_seed"]))
+                if permuted["version"] != label["version"]:
+                    raise ValueError("dependency label object mapping changed")
+                case = policy.prepare(permuted["frozen_request"], label["static"])
+                for sample in label["groups"]:
+                    phase = sample["state"]["phase"]
+                    if phase not in dep.PHASES or sample["rollout"]["policy"] != dep.FOLLOWUP:
+                        raise ValueError("unknown dependency stage or follow-up")
+                    counts["branches"] += len(sample["alternatives"])
+                    counts["states"] += 1
+                    if dependency_targets(sample):
+                        groups[phase].append((case, sample))
+                        counts[phase] += 1
+                    counts["primary_non_ties"] += len(set(sample["ranks"])) > 1
+            if not groups:
+                raise RuntimeError(f"no informative dependency labels for {edition}")
+            self.groups[edition] = groups
+            self.counts[edition] = dict(counts)
+
+    def batch(self, rng, size, update):
+        entries = []
+        editions = list(self.groups)
+        for offset in range(size):
+            edition = editions[(update + offset) % len(editions)]
+            phases = sorted(self.groups[edition])
+            phase = phases[(update * size + offset) % len(phases)]
+            case, sample = rng.choice(self.groups[edition][phase])
+            permutation = list(range(len(sample["ranks"])))
+            rng.shuffle(permutation)
+            view = sample["state"]
+            state = {**view, "candidates": [view["candidates"][i] for i in permutation]}
+            remap = {old: new for new, old in enumerate(permutation)}
+            pairs = [(remap[w], remap[l], weight) for w, l, weight in dependency_targets(sample)]
+            entries.append((case, state, pairs))
+        return entries
+
+
+def dependency_targets(sample):
+    ranks, outcomes = sample["ranks"], sample["alternatives"]
+    pairs = []
+    for i, j in ((i, j) for i in range(len(ranks)) for j in range(i + 1, len(ranks))):
+        if ranks[i] != ranks[j]:
+            ordered = (i, j) if ranks[i] < ranks[j] else (j, i)
+            pairs.append((*ordered, 1.0))
+        elif not outcomes[i]["delivered"] and not outcomes[j]["delivered"]:
+            a, b = outcomes[i]["score"], outcomes[j]["score"]
+            if a != b:
+                ordered = (i, j) if a > b else (j, i)
+                pairs.append((*ordered, .12))
+    return pairs
+
+
+def fit_dependency(run, cfg, model_dir, device, source, edition, *, parent=None):
+    dependency = dependency_compatibility(cfg, source)
+    path = run / "checkpoints" / f"{edition}.pt"
+    if path.exists():
+        report = read(run / "training" / f"{edition}.json")
+        if (report["checkpoint_sha256"] != sha_file(path) or report["compatibility"] != dependency
+                or report["config_sha256"] != digest(cfg)
+                or report["parent_sha256"] != (sha_file(parent) if parent else None)):
+            raise ValueError("saved dependency training lineage differs")
+        return path
+    policy = (load_dependency_model(model_dir, cfg, device, parent, source) if parent
+              else init_dependency_model(model_dir, cfg, device))
+    policy.enable_lora(True)
+    settings = cfg["training"]
+    editions = ("initial", "self", "focus") if edition == "focus" else ("initial", edition) if parent else (edition,)
+    corpus = DependencyCorpus(run, cfg, editions, policy)
+    params = {name: p for name, p in policy.named_parameters() if p.requires_grad}
+    optimizer = torch.optim.AdamW([
+        {"params": [p for n, p in params.items() if kind(n) != "lora"], "lr": settings["new_lr"]},
+        {"params": [p for n, p in params.items() if kind(n) == "lora"], "lr": settings["adapter_lr"]},
+    ])
+    initial = {key: value.clone() for key, value in policy.extra_state().items()}
+    rng = random.Random(cfg["seed"] + bool(parent))
+    updates = settings["self_updates" if parent else "initial_updates"]
+    if edition == "focus":
+        updates //= 2
+    records = []
+    peak = {}
+    started = monotonic_ns()
+    policy.reset_memory()
+    for update in range(updates):
+        entries = corpus.batch(rng, settings["batch"], update)
+        logits = policy.logits([(case, state) for case, state, _ in entries])
+        losses = []
+        for logit, (_, _, pairs) in zip(logits, entries):
+            winners, losers, weights = zip(*pairs)
+            w = logit.new_tensor(weights)
+            losses.append((F.softplus(-(logit[list(winners)] - logit[list(losers)])) * w).mean())
+        loss = torch.stack(losses).mean()
+        optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        grad = float(torch.nn.utils.clip_grad_norm_(list(params.values()), 2.0))
+        value = float(loss.detach())
+        if not np.isfinite([value, grad]).all() or grad <= 0:
+            raise RuntimeError("dependency training did not yield a finite, nonzero update")
+        if update == 0 or update + 1 == updates:
+            peak[str(update + 1)] = sizes_by_module({n: p.grad for n, p in params.items() if p.grad is not None})
+        optimizer.step()
+        records.append({"update": update + 1, "loss": value, "gradient": grad,
+                        "pairs": sum(len(e[2]) for e in entries)})
+        if (update + 1) % 20 == 0 or update + 1 == updates:
+            print(f"{edition} update {update + 1}/{updates}: loss={value:.5f} gradient={grad:.4f}", flush=True)
+    final = policy.extra_state()
+    changes = sizes_by_module({key: value.float() - initial[key].float() for key, value in final.items()})
+    if any(changes[module] <= 0 for module in ("relations", "input_adapter", "output_adapter", "lora", "preference")):
+        raise RuntimeError("a dependency decision module did not update")
+    probe_case, probe_state, _ = corpus.batch(random.Random(40), 1, 0)[0]
+    before_reload = policy.choose(probe_case, probe_state, defaultdict(int))
+    memory = policy.memory()
+    checkpoint = {"compatibility": dependency, "parameters": final, "targets": policy.targets,
+                  "optimizer": optimizer.state_dict(), "complete": True, "updates": updates}
+    candidate_path = path.with_name(f"{path.stem}-reload.pt")
+    save_checkpoint(candidate_path, checkpoint)
+    restored = load_dependency_model(model_dir, cfg, device, candidate_path, source)
+    after_reload = restored.choose(probe_case, probe_state, defaultdict(int))
+    reload_delta = max(abs(a - b) for a, b in zip(before_reload, after_reload))
+    if reload_delta > 1e-3 or max(range(len(before_reload)), key=before_reload.__getitem__) != max(
+        range(len(after_reload)), key=after_reload.__getitem__
+    ):
+        raise RuntimeError(f"dependency logits or selected action changed after reload: delta={reload_delta:.6f}")
+    candidate_path.replace(path)
+    report = {"compatibility": dependency, "config_sha256": digest(cfg), "updates": records, "editions": list(editions),
+              "label_counts": corpus.counts, "gradient_by_module": peak, "parameter_delta": changes,
+              "trainable_parameters": sum(p.numel() for p in params.values()), "gpu": memory,
+              "seconds": (monotonic_ns() - started) / 1e9, "checkpoint_sha256": sha_file(path),
+              "parent_sha256": sha_file(parent) if parent else None, "reload_max_delta": reload_delta,
+              "reload_logits": after_reload}
+    write(run / "training" / f"{edition}.json", report)
+    return path

@@ -30,7 +30,7 @@ def signature(trail):
 
 class Episode:
     def __init__(self, bridge, scene, cfg, seed, mode="A", model=None, *, started=None, deadline=None,
-                 rule="random", rounds=None, limit=None, ablation="normal", trace=True):
+                 rule="random", rounds=None, limit=None, ablation="normal", trace=True, retry_failures=True):
         self.bridge, self.scene, self.cfg, self.model = bridge, scene, cfg, model
         self.roles, self.rule = MODES[mode], rule
         self.rng = random.Random(seed)
@@ -40,14 +40,32 @@ class Episode:
         self.round_limit = cfg["sampling"]["rounds"] if rounds is None and deadline is None else rounds
         self.limit = cfg["sampling"]["episode_ticks"] if limit is None and deadline is None else limit
         self.ablation = ablation
+        self.retry_failures = retry_failures
         self.trace = [] if trace else None
         self.history = []
         self.context_refs = {}
         self.metrics = defaultdict(int)
         self.static = open_scene(bridge, scene)
+        self.predecessors = defaultdict(list)
+        self.time_neighbors = defaultdict(list)
+        self.related = defaultdict(list)
+        if self.static["precedence_enabled"]:
+            for first, second in self.static["precedences"]:
+                self.predecessors[second].append(first)
+                self.time_neighbors[first].append(second)
+                self.time_neighbors[second].append(first)
+        if self.static["related_enabled"]:
+            for first, second in self.static["related_pairs"]:
+                self.related[first].append(second)
+                self.related[second].append(first)
         self.protected = {t for t, item in enumerate(scene["tickets"]) if item["pinned"]}
         self.protected.update(t for t, _ in (scene["execution"] or {}).get("tickets", []))
         self.view = bridge.call("view")
+        self.owners = self.assignments(self.view)
+        self.route_versions = [0] * len(self.view["routes"])
+        self.state_version = 0
+        self.cycle_version = 0
+        self.blocked = {}
         self.case = None
         self.phase, self.round, self.phase_moves = "construct", 0, 0
         self.ticks = self.view["ticks"]
@@ -77,7 +95,8 @@ class Episode:
         return self.stop_reason is None
 
     def reset_order(self):
-        self.blocked = set()
+        if not self.retry_failures:
+            self.blocked.clear()
         self.order = list(range(len(self.scene["tickets"])))
         self.rng.shuffle(self.order)
         if self.rule == "scarce":
@@ -89,13 +108,41 @@ class Episode:
     def movable(self):
         return [t for route in self.view["routes"] for t in route if t not in self.protected]
 
+    @staticmethod
+    def assignments(view):
+        return {t: a for a, route in enumerate(view["routes"]) for t in route}
+
+    def failure_version(self, task, cyclic):
+        neighbors = (*self.time_neighbors[task], *self.related[task])
+        owners = tuple(self.owners.get(t, -1) for t in neighbors)
+        routes = set(self.static["candidates"][task]).union(a for a in owners if a >= 0)
+        return (self.state_version if cyclic or self.view.get("timing_blocked") else self.cycle_version,
+                owners, tuple((a, self.route_versions[a]) for a in sorted(routes)))
+
+    def mark_failure(self, task, result):
+        cyclic = result.get("cyclic_trial", False)
+        reason = ("precedence_not_ready" if any(t not in self.owners for t in self.predecessors[task])
+                  else "no_improving_slot")
+        self.blocked[task] = {"reason": reason, "cyclic": cyclic, "version": self.failure_version(task, cyclic)}
+
     def available(self):
-        assigned = {t for route in self.view["routes"] for t in route}
-        return [t for t in self.order if t not in assigned and t not in self.blocked and self.static["candidates"][t]]
+        result = []
+        for t in self.order:
+            if t in self.owners or not self.static["candidates"][t]:
+                continue
+            failure = self.blocked.get(t)
+            if failure is not None:
+                if not self.retry_failures or failure["version"] == self.failure_version(t, failure["cyclic"]):
+                    continue
+                del self.blocked[t]
+                self.metrics["reopened_tasks"] += 1
+            result.append(t)
+        return result
 
     def dynamic(self):
         return {"view": self.view, "phase": self.phase, "round": self.round, "remaining": self.fraction(),
-                "recent": self.recent, "blocked": sorted(self.blocked)}
+                "recent": self.recent, "blocked": sorted(self.blocked),
+                "failures": {str(t): failure["reason"] for t, failure in self.blocked.items()}}
 
     def refresh(self, reason):
         self.refreshes += 1
@@ -116,7 +163,32 @@ class Episode:
             self.first = self.spent_ns()
 
     def update(self, view=None):
-        self.view = self.bridge.call("view") if view is None else view
+        next_view = self.bridge.call("view") if view is None else view
+        changed = {a for a, (old, new) in enumerate(zip(self.view["routes"], next_view["routes"])) if old != new}
+        if changed:
+            self.state_version += 1
+            if self.view.get("timing_blocked") or next_view.get("timing_blocked"):
+                self.cycle_version = self.state_version
+            next_owners = self.assignments(next_view)
+            # Include old and new timing components. A downstream route can
+            # become relevant to a trial even if its committed times stayed put.
+            if self.time_neighbors:
+                coupled = defaultdict(set)
+                for owners in (self.owners, next_owners):
+                    for first, second in self.static["precedences"]:
+                        a, b = owners.get(first), owners.get(second)
+                        if a is not None and b is not None and a != b:
+                            coupled[a].add(b)
+                            coupled[b].add(a)
+                frontier = list(changed)
+                while frontier:
+                    linked = coupled[frontier.pop()] - changed
+                    changed.update(linked)
+                    frontier.extend(linked)
+            for a in changed:
+                self.route_versions[a] = self.state_version
+            self.owners = next_owners
+        self.view = next_view
         self.ticks = self.view["ticks"]
         self.incumbent()
 
@@ -192,9 +264,10 @@ class Episode:
         reply = self.slots(task)
         options = reply["slots"]
         meta = {"task": task, "available": available, "improving_slots": len(options), "evaluated": reply["evaluated"],
-                "status": reply["status"]}
-        if reply["status"] == "budget_exhausted":
-            self.stop_reason = "deadline" if self.deadline is not None else "engine_limit"
+                "status": reply["status"], "complete": reply["complete"], "cutoff": reply["reason"],
+                "cyclic_trial": reply["cyclic_trial"], "revision": reply["revision"], "request_id": reply["request_id"]}
+        if not reply["complete"] and (not options or not self.active()):
+            self.stop_reason = "deadline" if reply["reason"] == "deadline" else "engine_limit"
             return None, options, meta
         if not options:
             return None, options, meta
@@ -208,21 +281,24 @@ class Episode:
         learned = self.learned() and forced is None
         if action is None:
             status = self.stop_reason or "no_candidate"
-            if "task" in masks and self.stop_reason is None:
-                self.blocked.add(masks["task"])
+            if "task" in masks and self.stop_reason is None and masks["complete"]:
+                self.mark_failure(masks["task"], masks)
+            failure = self.blocked.get(masks.get("task"))
             result = {"action": None, "before": self.view["score"], "after": self.view["score"], "status": status,
-                      "reason": "no_improving_slot" if status == "no_candidate" else status, "ticks": self.ticks}
+                      "reason": failure["reason"] if failure and status == "no_candidate" else status, "ticks": self.ticks}
         else:
-            result = self.bridge.call("act", action=action, commit=True, improve=action["kind"] == "insert", **self.budget())
+            result = self.bridge.call("act", action=action, commit=True, improve=action["kind"] == "insert",
+                                      revision=masks.get("revision"), request_id=masks.get("request_id"), **self.budget())
             self.ticks = result["ticks"]
             if result["status"] == "committed":
+                self.blocked.pop(action.get("task"), None)
                 self.update()
             elif result["status"] == "budget_exhausted":
                 self.stop_reason = "deadline" if self.deadline is not None else "engine_limit"
             elif forced is not None or action["kind"] == "remove":
                 raise RuntimeError(f"unexpected action feedback: {result}")
-            else:
-                self.blocked.add(action["task"])
+            elif masks.get("complete") and result["status"] != "stale":
+                self.mark_failure(action["task"], masks)
         self.recent = [*(i - j for i, j in zip(result["after"], result["before"])), int(result["status"] == "committed")]
         if self.trace is not None:
             self.trace.append({**result, "phase": self.phase, "round": self.round, "context": self.refreshes,
@@ -250,6 +326,8 @@ class Episode:
     def snapshot(self):
         return copy.deepcopy({"engine": self.bridge.call("snapshot"), "view": self.view, "rng": self.rng.getstate(),
                               "roles": self.roles, "rule": self.rule, "order": self.order, "blocked": sorted(self.blocked),
+                              "failures": self.blocked, "route_versions": self.route_versions,
+                              "state_version": self.state_version, "cycle_version": self.cycle_version,
                               "context": self.context, "refreshes": self.refreshes, "phase": self.phase, "round": self.round,
                               "phase_moves": self.phase_moves, "recent": self.recent, "limit": self.limit,
                               "round_limit": self.round_limit, "initial": self.initial, "first": self.first,
@@ -261,5 +339,14 @@ class Episode:
         for key in ("view", "roles", "rule", "order", "context", "refreshes", "phase", "round", "phase_moves",
                     "recent", "limit", "round_limit", "initial", "first", "stop_reason"):
             setattr(self, key, snapshot[key])
-        self.blocked, self.ticks = set(snapshot["blocked"]), snapshot["engine"]["ticks"]
+        self.owners = self.assignments(self.view)
+        self.route_versions = snapshot.get("route_versions", [0] * len(self.view["routes"]))
+        self.state_version = snapshot.get("state_version", 0)
+        self.cycle_version = snapshot.get("cycle_version", 0)
+        self.blocked = {int(t): {**failure, "version": as_tuple(failure["version"])}
+                        for t, failure in snapshot.get("failures", {}).items()}
+        if "failures" not in snapshot:
+            for t in snapshot["blocked"]:
+                self.mark_failure(t, {})
+        self.ticks = snapshot["engine"]["ticks"]
         self.cache = cache
